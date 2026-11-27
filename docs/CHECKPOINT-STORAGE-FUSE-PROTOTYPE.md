@@ -185,17 +185,19 @@ and choose new output directory names for every build and probe.
 CHECKPOINT_JDK21=/path/to/jdk-21
 CHECKPOINT_DOCKER=/path/to/docker
 CHECKPOINT_DOCKER_HOST=unix:///var/run/docker.sock
+CHECKPOINT_BUNDLE=jobs/checkpoint-storage-helper-local-01
 
 python3 testcontainers/checkpoint_storage_build.py \
   --java-home "$CHECKPOINT_JDK21" \
   --docker "$CHECKPOINT_DOCKER" \
   --docker-host "$CHECKPOINT_DOCKER_HOST" \
-  --output jobs/checkpoint-storage-helper-local-01
+  --output "$CHECKPOINT_BUNDLE"
 
+CHECKPOINT_IMAGE_ID=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["imageId"])' < "$CHECKPOINT_BUNDLE/build-evidence.json")
 python3 tools/checkpoint_storage_probe.py \
-  --bundle jobs/checkpoint-storage-helper-local-01 \
+  --bundle "$CHECKPOINT_BUNDLE" \
   --output jobs/checkpoint-storage-probe-local-01 \
-  --image-id sha256:2e93ded2cb7bf1a50f71b663d5e3ea01420bcc4e549cbf666d05120f939713c7 \
+  --image-id "$CHECKPOINT_IMAGE_ID" \
   --platform linux/arm64 \
   --docker "$CHECKPOINT_DOCKER" \
   --docker-host "$CHECKPOINT_DOCKER_HOST"

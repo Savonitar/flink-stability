@@ -100,6 +100,23 @@ class ExecutableScenarioPlanCompilerTest {
         })));
     }
 
+    @Test void kafkaBrokerRestartDoesNotRequirePostRestoreInputForKeyedState() {
+        var plan = compiler.compile(resolved(document -> {
+            keyedPrefix(document);
+            ((ObjectNode) document.at("/setup/kafka/clusters/main")).put("brokers", 3);
+            document.at("/setup/kafka/clusters/main/topics").forEach(topic ->
+                    ((ObjectNode) topic).put("replication_factor", 3));
+            var steps = replaceSteps(document);
+            steps.addObject().putObject("kill").putObject("target")
+                    .put("kind", "named").put("role", "broker").put("name", "broker-1");
+            steps.addObject().putObject("restart").put("component", "kafka").put("name", "broker-1");
+        }));
+        assertEquals(10, plan.input().totalRecords());
+        assertEquals(8, ((ExecutableScenarioPlan.KafkaStatePrefixValidation) plan.terminalValidation()).keyCount());
+        assertEquals(List.of(new ExecutableScenarioPlan.BrokerOperation("broker-1", false),
+                new ExecutableScenarioPlan.BrokerOperation("broker-1", true)), plan.phases().getFirst().steps());
+    }
+
     @Test void keyedPrefixRejectsUnsupportedTopologiesBeforeArtifacts() {
         for (String change : List.of("parallelism", "taskmanagers", "source-partitions", "sink-partitions", "ttl", "storage", "pooling", "restore")) {
             var failure = assertThrows(SpecificationException.class, () -> compiler.compile(resolved(document -> {

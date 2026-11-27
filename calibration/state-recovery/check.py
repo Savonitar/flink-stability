@@ -20,6 +20,12 @@ MISMATCH = "validator.kafka.state-prefix.state-mismatch"
 ENTRY_CLASSES = ("org.apache.flink.connector.kafka.source.KafkaSource",
                  "org.apache.flink.connector.kafka.sink.KafkaSink")
 MAX_FILE_BYTES = 64 * 1024 * 1024
+MAX_PROCESS_LOG_BYTES = 4 * 1024 * 1024
+MAX_MARKERS = 4096
+MAX_MARKER_UTF16_UNITS = 2048
+# Character.isWhitespace, used by Java String.stripTrailing, excludes nonbreaking spaces.
+JAVA_WHITESPACE = ("\t\n\v\f\r\x1c\x1d\x1e\x1f \u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+                   "\u2008\u2009\u200a\u2028\u2029\u205f\u3000")
 MAX_LONG = (1 << 63) - 1
 STATE_SAMPLE_FIELDS = {"partition", "offset", "id", "expectedKey", "actualKey", "expectedCount",
                        "actualCount", "expectedSum", "actualSum"}
@@ -68,9 +74,9 @@ def guarded(path, scope):
     return path
 
 
-def read(path, scope, expected=None):
+def read(path, scope, expected=None, *, maximum=MAX_FILE_BYTES):
     path = guarded(path, scope)
-    require(path.is_file() and path.stat().st_size <= MAX_FILE_BYTES, "Missing or oversized evidence: " + str(path))
+    require(path.is_file() and path.stat().st_size <= maximum, "Missing or oversized evidence: " + str(path))
     data = path.read_bytes()
     if expected is not None:
         require(digest(data) == sha(expected), "Evidence hash mismatch: " + str(path))
@@ -272,16 +278,55 @@ def check_mutant_state(state, proof, keys, total):
                 "State sample differs from the proven reset mutant's per-key suffix arithmetic")
 
 
+def taskmanager_log_bindings(evidence):
+    """The single-worker controls register #1 at startup and #2 only for the declared replacement."""
+    components = [row for row in evidence["flinkRuntime"]["components"] if row["logicalName"].startswith("taskmanager-")]
+    require(1 <= len(components) <= 2, "Unexpected number of physical TaskManagers")
+    if evidence["taskManagerRestarts"]:
+        require(len(evidence["taskManagerRestarts"]) == len(evidence["taskManagerKills"]) == 1,
+                "Ambiguous TaskManager replacement")
+        restart = evidence["taskManagerRestarts"][0]
+        require(restart["previousIdentity"] == evidence["taskManagerKills"][0]["identity"],
+                "Replacement differs from the killed TaskManager")
+        ordered = [restart["previousIdentity"], restart["replacementIdentity"]]
+    else:
+        require(len(components) == 1 and not evidence["taskManagerKills"], "Missing TaskManager replacement")
+        ordered = components
+    # Older state-only receipts omit classLoadProcess. The observed restart distinguishes
+    # the killed container from its replacement without relying on the order of components.
+    logical = ordered[0]["logicalName"]
+    require(re.fullmatch(r"taskmanager-[0-9]+", logical), "Invalid TaskManager logical name")
+    by_id = {row["runtimeId"]: row for row in components}
+    require(len(by_id) == len(ordered) and set(by_id) == {row["runtimeId"] for row in ordered},
+            "TaskManager lifecycle differs from the registered runtime components")
+    bindings = {}
+    for incarnation, identity in enumerate(ordered, 1):
+        runtime_id = identity["runtimeId"]
+        process = f"{logical}#{incarnation}"
+        component = by_id[runtime_id]
+        require(identity["logicalName"] == component["logicalName"] == logical
+                and component.get("classLoadProcess", process) == process
+                and component.get("runtimeJar", {}).get("classLoadProcess", process) == process,
+                "Physical TaskManager differs from its registered log process")
+        bindings[process] = (logical, runtime_id)
+    processes = [entry["process"] for entry in evidence["subjectClasses"]["processes"]
+                 if entry["process"].startswith("taskmanager-")]
+    require(len(processes) == len(bindings) and set(processes) == set(bindings),
+            "Subject and physical TaskManager log registrations differ")
+    return bindings
+
+
 def verify_marker_logs(directory, evidence):
     """Match all receipts for the submitted job in each registered TaskManager log."""
     state = evidence["stateRecovery"]
-    processes = [entry["process"] for entry in evidence["subjectClasses"]["processes"]
-                 if entry["process"].startswith("taskmanager-")]
-    require(processes and len(set(processes)) == len(processes), "Missing or duplicate TaskManager process")
-    expected_by_process = {process: {} for process in processes}
+    bindings = taskmanager_log_bindings(evidence)
+    expected_by_process = {process: {} for process in bindings}
+    require(len(state["trace"]["markers"]) <= MAX_MARKERS, "State marker limit exceeded")
     for marker in state["trace"]["markers"]:
-        process, number = marker["process"]["process"], marker["lineNumber"]
-        require(process in expected_by_process and integer(number, 1), "Invalid marker process or line")
+        identity, number = marker["process"], marker["lineNumber"]
+        process = identity["process"]
+        require(bindings.get(process) == (identity["logicalName"], identity["runtimeId"]) and integer(number, 1),
+                "Marker differs from the registered physical TaskManager or has an invalid line")
         require(number not in expected_by_process[process], "Duplicate typed marker line")
         expected = {"version": "1", "jobId": marker["jobId"], "operatorUid": marker["operatorUid"],
                     "attempt": str(marker["executionAttempt"]), "subtask": str(marker["subtask"]),
@@ -295,15 +340,17 @@ def verify_marker_logs(directory, evidence):
 
     receipts = {}
     for process, expected_lines in expected_by_process.items():
-        require(re.fullmatch(r"taskmanager-[0-9]+#[0-9]+", process), "Invalid TaskManager process name")
         name = "flink-stability-output-" + process.replace("#", "-") + ".log"
-        data = read(directory / "logs" / name, directory)
+        data = read(directory / "logs" / name, directory, maximum=MAX_PROCESS_LOG_BYTES)
         require(not data or data.endswith(b"\n"), "Incomplete final TaskManager output line")
         for number, line in enumerate(data.decode("utf-8").split("\n"), 1):
             prefix = line.find("STATE_PREFIX_")
             if prefix < 0:
                 continue
-            tokens = line[prefix + len("STATE_PREFIX_"):].rstrip().split(" ")
+            raw = line[prefix:]
+            require(len(raw) <= MAX_MARKER_UTF16_UNITS and len(raw.encode("utf-16-le")) <= 2 * MAX_MARKER_UTF16_UNITS,
+                    "State marker too long")
+            tokens = raw[len("STATE_PREFIX_"):].rstrip(JAVA_WHITESPACE).split(" ")
             pairs = [token.split("=", 1) for token in tokens[1:]]
             require(pairs and all(len(pair) == 2 and all(pair) for pair in pairs), "Malformed raw marker fields")
             fields = unique_object(pairs)

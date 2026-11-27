@@ -19,6 +19,7 @@ native_fixture = load("test_checkpoint_storage_calibration_check")
 build_fixture = load("test_state_recovery_build_contract")
 launch_fixture = load("test_checkpoint_storage_check_launch")
 check = native_fixture.check
+HELPER_CONTAINERS = ("checkpoint-fuse-build-" + "1" * 16, "checkpoint-fuse-smoke-" + "2" * 16)
 
 
 def put(path, value):
@@ -56,12 +57,15 @@ class CompleteFrozenMatrix:
         helper = json.loads(helper_path.read_bytes())
         config = fixture.manifest["runtimeIdentity"]["flinkImageId"]
         helper["imageId"] = image_index or config
+        digest = "flink@" + (image_index or "sha256:" + "e" * 64)
+        # The published PR4 parent has imageInspection but no per-container receipts.
+        helper.update(imageDigest=digest, imageInspection={"Id": helper["imageId"], "Os": "linux",
+                      "Architecture": "arm64", "RepoDigests": [digest]})
         if image_index:
-            digest = "flink@" + image_index
-            helper.update(imageDigest=digest, imageInspection={"Id": image_index, "Os": "linux",
-                          "Architecture": "arm64", "RepoDigests": [digest]},
-                          containerImageIdentities=[{"containerImageId": config, "inspectedImageId": image_index,
-                                                     "repoDigests": [digest]}])
+            helper["containerImageIdentities"] = [{"container": name, "containerImageId": config,
+                                                   "inspectedImageId": image_index, "repoDigests": [digest]}
+                                                  for name in HELPER_CONTAINERS]
+            helper["cleanup"] = [{"container": name, "status": "removed"} for name in reversed(HELPER_CONTAINERS)]
         fixture.manifest["helperBuild"].update(imageId=helper["imageId"], manifestSha256=put(helper_path, helper))
         for path in fixture.references.values():
             result = json.loads(path.read_bytes())
@@ -97,18 +101,30 @@ class ContractEntryPointsTest(unittest.TestCase):
             scenario = (case.batch / cell["catalog"] / (check.SCENARIO + ".yaml")).read_text()
             self.assertEqual(2, scenario.count('image_id: "' + index + '"'))
         helper = json.loads((case.batch / "artifacts/helper/build-evidence.json").read_bytes())
+        bindings = helper["containerImageIdentities"]
+        for incomplete in (bindings[1:], bindings[:1] * 2, [dict(bindings[0], container="unrelated"), bindings[1]]):
+            with self.subTest(incomplete=incomplete), self.assertRaisesRegex(ValueError, "build and smoke"):
+                check.audit.verify_helper_build_image(dict(helper, containerImageIdentities=incomplete), index,
+                                                      case.manifest["runtimeIdentity"]["flinkImageId"])
         helper["containerImageIdentities"][0]["containerImageId"] = index
         with self.assertRaisesRegex(ValueError, "differs from the frozen runtime"):
             check.audit.verify_helper_build_image(helper, index, case.manifest["runtimeIdentity"]["flinkImageId"])
 
-    def test_equal_image_ids_only_allow_legacy_fallback_without_inspection_fields(self):
+    def test_legacy_exact_image_inspection_and_modern_per_container_evidence(self):
         pin = "sha256:" + "7" * 64
-        build = {"imageId": pin, "imageDigest": "flink@" + pin}
+        build = {"imageId": pin, "imageDigest": "flink@" + pin,
+                 "cleanup": [{"container": name, "status": "removed"} for name in HELPER_CONTAINERS]}
         check.audit.verify_helper_build_image(build, pin, pin)
         inspection = {"Id": pin, "Os": "linux", "Architecture": "arm64", "RepoDigests": [build["imageDigest"]]}
-        containers = [{"containerImageId": pin, "inspectedImageId": pin, "repoDigests": [build["imageDigest"]]}]
+        containers = [{"container": name, "containerImageId": pin, "inspectedImageId": pin, "repoDigests": [build["imageDigest"]]}
+                      for name in HELPER_CONTAINERS]
+        check.audit.verify_helper_build_image(dict(build, imageInspection=inspection), pin, pin)
+        with self.assertRaisesRegex(ValueError, "Legacy helper image ID differs"):
+            check.audit.verify_helper_build_image(dict(build, imageInspection=inspection), pin, "sha256:" + "1" * 64)
+        with self.assertRaisesRegex(ValueError, "differs from build inspection"):
+            check.audit.verify_helper_build_image(dict(build, imageInspection=dict(inspection, Architecture="amd64")), pin, pin)
         check.audit.verify_helper_build_image(dict(build, imageInspection=inspection, containerImageIdentities=containers), pin, pin)
-        for partial in ({"imageInspection": inspection}, {"containerImageIdentities": containers}):
+        for partial in ({"imageIdentity": {}, "imageInspection": inspection}, {"containerImageIdentities": containers}):
             with self.subTest(field=next(iter(partial))), self.assertRaisesRegex(ValueError, "Incomplete helper image"):
                 check.audit.verify_helper_build_image(dict(build, **partial), pin, pin)
         with self.assertRaisesRegex(ValueError, "differs from build inspection"):

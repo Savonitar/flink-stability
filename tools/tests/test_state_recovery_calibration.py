@@ -384,6 +384,69 @@ class StateRecoveryCheckerTest(unittest.TestCase):
             self.assertFalse(report["qualified"])
             self.assertIn("Unreported", report["errors"][0]["error"])
 
+    def test_recovery_receipts_cannot_swap_the_original_and_replacement_process_logs(self):
+        with tempfile.TemporaryDirectory() as name:
+            batch = Path(name).resolve() / "jobs/batch"
+            matrix_fixture(batch)
+            directory = batch / "attempts/correct-restart/run-1"
+            stdout = directory / "stdout.json"
+            result = json.loads(stdout.read_bytes())
+            evidence = result["evidence"]
+            components = {row["runtimeId"]: row for row in evidence["flinkRuntime"]["components"]}
+            original, replacement = "taskmanager-1#1", "taskmanager-1#2"
+            paths = [directory / "logs" / ("flink-stability-output-" + value.replace("#", "-") + ".log")
+                     for value in (original, replacement)]
+            first, second = [path.read_bytes() for path in paths]
+            state = json.dumps(evidence["stateRecovery"])
+            def swap_process(identity):
+                if identity.get("process") == original:
+                    identity["process"] = replacement
+                elif identity.get("process") == replacement:
+                    identity["process"] = original
+                return identity
+
+            for explicit in (False, True):
+                with self.subTest(explicit_registration=explicit):
+                    if explicit:
+                        components["tm-a"]["classLoadProcess"] = original
+                        components["tm-b"]["classLoadProcess"] = replacement
+                    evidence["stateRecovery"] = json.loads(state)
+                    stdout.write_text(json.dumps(result))
+                    paths[0].write_bytes(first)
+                    paths[1].write_bytes(second)
+                    self.assertTrue(check.check_matrix(batch)["qualified"])
+                    evidence["stateRecovery"] = json.loads(state, object_hook=swap_process)
+                    stdout.write_text(json.dumps(result))
+                    paths[0].write_bytes(second)
+                    paths[1].write_bytes(first)
+                    report = check.check_matrix(batch)
+                    self.assertFalse(report["qualified"])
+                    self.assertIn("registered physical TaskManager", report["errors"][0]["error"])
+            evidence["stateRecovery"] = json.loads(state)
+            paths[0].write_bytes(first)
+            paths[1].write_bytes(second)
+            components["tm-b"]["classLoadProcess"] = original
+            stdout.write_text(json.dumps(result))
+            self.assertIn("registered log process", check.check_matrix(batch)["errors"][0]["error"])
+
+    def test_marker_length_and_trailing_characters_follow_the_jvm(self):
+        with tempfile.TemporaryDirectory() as name:
+            batch = Path(name).resolve() / "jobs/batch"
+            matrix_fixture(batch)
+            path = batch / "attempts/correct-uninterrupted/run-1/logs/flink-stability-output-taskmanager-1-1.log"
+            head, tail = path.read_bytes().split(b"\n", 1)
+            for padding, valid in ((b" " * (2048 - len(head)), True), (b" " * (2049 - len(head)), False),
+                                   ("\u2009".encode(), True), ("\u00a0".encode(), False),
+                                   ("\u0085".encode(), False), ("\u2007".encode(), False), ("\u202f".encode(), False)):
+                with self.subTest(bytes=len(padding), valid=valid):
+                    path.write_bytes(head + padding + b"\n" + tail)
+                    self.assertEqual(valid, check.check_matrix(batch)["qualified"])
+            # The limit applies to UTF-16 code units even for another job's marker.
+            foreign = "STATE_PREFIX_START jobId=other value="
+            foreign += "\U0001f642" * ((2048 - len(foreign)) // 2 + 1)
+            path.write_bytes(head + b"\n" + tail + foreign.encode() + b"\n")
+            self.assertIn("marker too long", check.check_matrix(batch)["errors"][0]["error"])
+
     def test_rejects_duplicate_json_and_symlink_or_traversal_evidence(self):
         with self.assertRaises(ValueError):
             json.loads('{"a":1,"a":2}', object_pairs_hook=check.unique_object)

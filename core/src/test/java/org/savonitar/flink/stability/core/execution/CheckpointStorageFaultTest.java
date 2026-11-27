@@ -149,6 +149,68 @@ class CheckpointStorageFaultTest {
         assertEquals(1, fake.count("abort"));
     }
 
+    @Test void deadlineInsideRecoveredSnapshotDiscardsResponsesWithoutPublishingTheSample() throws Exception {
+        var fake = new Fixture(Mode.HEALTHY);
+        var runtime = proxy(V1AttemptRuntime.class, (method, arguments) -> {
+            var result = fake.runtimeCall(method, arguments);
+            if (method.equals("storageSnapshot") && fake.phase == 5) fake.now.set(Duration.ofSeconds(3).toNanos());
+            return result;
+        });
+        var evidence = fake.execute(fake.flink, runtime, new ExecutableScenarioPlan.CheckpointControls(0, 1, 10));
+
+        assertFalse(evidence.confirmed());
+        assertTrue(evidence.errors().stream().anyMatch(error -> error.contains("deadline expired")));
+        fake.captures.assertClosed();
+        var recoveryCalls = fake.captures.calls.stream().filter(call -> call.context().equals("phase-5")).toList();
+        assertEquals(List.of("observe", "checkpointHistory"), recoveryCalls.stream()
+                .map(RecordingRawEvidenceCaptures.Call::operation).toList());
+        recoveryCalls.forEach(fake.captures::assertDiscarded);
+        assertEquals(CheckpointStorageFault.Stage.HEALED, evidence.samples().getLast().stage());
+    }
+
+    @Test void failedRetentionDoesNotPublishSampleOrTriggerReferences() throws Exception {
+        for (var operation : List.of("checkpointHistory", "triggerCheckpoint", "checkpointStatus")) {
+            var fake = new Fixture(Mode.HEALTHY);
+            var flink = proxy(FlinkScenarioControl.class, (method, arguments) -> {
+                var result = fake.flinkCall(method, arguments);
+                if (method.equals(operation)) Files.createFile(Path.of(fake.captures.latest().getFirst().path()));
+                return result;
+            });
+            var evidence = fake.execute(flink, fake.runtime, new ExecutableScenarioPlan.CheckpointControls(0, 1, 10));
+
+            assertFalse(evidence.confirmed(), operation);
+            assertTrue(evidence.errors().stream().anyMatch(error -> error.contains("FileAlreadyExistsException")), operation);
+            fake.captures.assertClosed();
+            var retained = fake.captures.store.since(0);
+            assertTrue(retained.containsAll(evidence.triggerSubmitEvidence()), operation);
+            if (evidence.triggerResult() != null) assertTrue(retained.containsAll(evidence.triggerResult().rawEvidence()), operation);
+            for (var sample : evidence.samples()) {
+                assertTrue(retained.containsAll(sample.job().rawEvidence()), operation);
+                assertTrue(retained.containsAll(sample.checkpoints().rawEvidence()), operation);
+            }
+        }
+    }
+
+    @Test void failedSubmissionSuppressesItsRetentionFailureWithoutPublishingTheReceipt() throws Exception {
+        var fake = new Fixture(Mode.HEALTHY);
+        var lostResponse = new IOException("lost POST response");
+        var flink = proxy(FlinkScenarioControl.class, (method, arguments) -> {
+            var result = fake.flinkCall(method, arguments);
+            if (method.equals("triggerCheckpoint")) {
+                Files.createFile(Path.of(fake.captures.latest().getFirst().path()));
+                throw lostResponse;
+            }
+            return result;
+        });
+        var evidence = fake.execute(flink, fake.runtime, new ExecutableScenarioPlan.CheckpointControls(0, 1, 10));
+        assertFalse(evidence.confirmed());
+        assertEquals(List.of("IOException: lost POST response"), evidence.errors());
+        assertEquals(1, lostResponse.getSuppressed().length);
+        assertInstanceOf(java.nio.file.FileAlreadyExistsException.class, lostResponse.getSuppressed()[0]);
+        assertTrue(evidence.triggerSubmitEvidence().isEmpty());
+        fake.captures.assertClosed();
+    }
+
     @Test void idlessStartupTriggerFailuresPermitTheWholeFaultSequenceWithoutResettingCounts() throws Exception {
         var fake = new Fixture(Mode.HEALTHY);
         fake.startupIdlessFailures = 1;
@@ -561,6 +623,24 @@ class CheckpointStorageFaultTest {
         }
     }
 
+    @Test void replacementBackingEioAfterRecoveryInvalidatesTheFinalCapture() throws Exception {
+        var fixture = new Fixture(Mode.HEALTHY);
+        var fault = fixture.execute();
+        var finalCapture = fixture.snapshot(true);
+        assertTrue(CheckpointStorageFault.finalConfirmed(fault, finalCapture));
+        var instances = finalCapture.instances().stream().map(instance -> {
+            if (!instance.instance().equals(REPLACEMENT)) return instance;
+            var journal = new ArrayList<>(instance.operations());
+            long sequence = instance.lastSequence() + 1;
+            journal.add(operation(REPLACEMENT, sequence, "write", PREFIX + "6/state.bin", 5, 0, null));
+            var status = new StorageFaultControl.Status(StorageFaultControl.State.HEALTHY, null, 0, sequence, 0, 0, true, false);
+            return new StorageFaultControl.InstanceEvidence(REPLACEMENT, instance.verification(), status,
+                    true, true, instance.journalPath(), instance.journalSha256(), instance.journalBytes(), sequence,
+                    journal, instance.commands(), instance.diagnostics());
+        }).toList();
+        assertFalse(CheckpointStorageFault.finalConfirmed(fault, copy(finalCapture, true, true, instances)));
+    }
+
     @Test void finalCaptureExceptionRetainsUnavailableEvidence() {
         V1AttemptRuntime runtime = proxy(V1AttemptRuntime.class, (method, arguments) -> {
             if (method.equals("storageSnapshot")) throw new IllegalStateException("journal capture failed");
@@ -709,6 +789,11 @@ class CheckpointStorageFaultTest {
         }
 
         CheckpointStorageFault.Evidence execute(ExecutableScenarioPlan.CheckpointControls declaredControls) {
+            return execute(flink, runtime, declaredControls);
+        }
+
+        CheckpointStorageFault.Evidence execute(FlinkScenarioControl flink, V1AttemptRuntime runtime,
+                                                ExecutableScenarioPlan.CheckpointControls declaredControls) {
             var runner = new CheckpointStorageFault(flink, runtime, (job, target, budget) -> {
                 actions.add("gate"); assertEquals("taskmanager-1", target); assertEquals(JOB, job.jobId());
                 if (mode == Mode.GATE_DEADLINE) now.set(Duration.ofSeconds(3).toNanos());

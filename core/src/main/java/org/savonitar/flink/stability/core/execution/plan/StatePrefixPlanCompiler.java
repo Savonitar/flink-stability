@@ -33,6 +33,7 @@ final class StatePrefixPlanCompiler {
                     "keyed-prefix-v1 requires one JM/TM, parallelism 1, no HA/TTL, filesystem checkpoints and EOS/INCREMENTING");
         }
         JsonNode clusters = document.at("/setup/kafka/clusters");
+        boolean taskManagerRecovery = hasTaskManagerKill(document.path("phases"));
         for (JsonNode cluster : clusters) {
             for (JsonNode topic : cluster.path("topics")) {
                 String name = topic.path("name").asText();
@@ -45,7 +46,7 @@ final class StatePrefixPlanCompiler {
                     reject(source, issues, "input-faults-unsupported", "$/setup/kafka/clusters",
                             "keyed-prefix-v1 requires a complete generated input manifest without preload faults");
                 }
-                if (topic.has("input_source") && hasKill(document.path("phases"))
+                if (topic.has("input_source") && taskManagerRecovery
                         && topic.at("/input_source/total").asLong() < 2L * job.at("/behavior/key_count").asInt()) {
                     reject(source, issues, "input-too-small", "$/setup/kafka/clusters",
                             "State recovery requires at least two events per key: nonzero checkpoint state and a suffix after restore");
@@ -55,9 +56,14 @@ final class StatePrefixPlanCompiler {
         rejectRestoreSteps(source, document.path("phases"), issues);
     }
 
-    private static boolean hasKill(JsonNode node) {
-        if (node.has("kill") || node.path("network_fault").has("restart")) return true;
-        if (node.isContainerNode()) for (JsonNode child : node) if (hasKill(child)) return true;
+    private static boolean hasTaskManagerKill(JsonNode node) {
+        if ("taskmanager".equals(node.at("/kill/target/role").asText())
+                || "taskmanager".equals(node.at("/network_fault/restart/component").asText())) {
+            return true;
+        }
+        for (JsonNode child : node) {
+            if (hasTaskManagerKill(child)) return true;
+        }
         return false;
     }
 

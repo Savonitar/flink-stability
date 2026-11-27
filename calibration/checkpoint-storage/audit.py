@@ -51,18 +51,34 @@ def verify_helper_build_image(build, pin, container_id):
     inspected = build["imageId"]
     require(all(isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value)
                 for value in (pin, inspected, container_id)), "Invalid helper image identity")
-    if pin == inspected == container_id and "imageInspection" not in build and "containerImageIdentities" not in build:
-        return  # Historical builds recorded one immutable image ID.
-    require(isinstance(build.get("imageInspection"), dict) and isinstance(build.get("containerImageIdentities"), list),
-            "Incomplete helper image inspection evidence")
+    # PR4 builds recorded the exact config ID and optionally its image inspection.
+    # The later imageIdentity format also records each physical build container.
+    legacy = "imageIdentity" not in build and "containerImageIdentities" not in build
+    if legacy:
+        require(pin == inspected == container_id, "Legacy helper image ID differs from the frozen runtime")
+        if "imageInspection" not in build:
+            return
+    require(isinstance(build.get("imageInspection"), dict), "Incomplete helper image inspection evidence")
     inspection = build["imageInspection"]
     digests = image_digests(inspection["RepoDigests"])
     require(inspection["Id"] == inspected and inspection["Os"] == "linux" and inspection["Architecture"] == "arm64"
             and build["imageDigest"] in inspection["RepoDigests"]
             and (inspected == container_id or inspected in digests)
             and (pin == inspected or pin in digests), "Helper image pin differs from build inspection")
-    containers = build["containerImageIdentities"]
-    require(containers and all(row["containerImageId"] == container_id and row["inspectedImageId"] == inspected
+    if legacy:
+        return
+    containers = build.get("containerImageIdentities")
+    require(isinstance(containers, list) and containers, "Incomplete helper image inspection evidence")
+    cleanup = build.get("cleanup")
+    require(isinstance(cleanup, list) and len(cleanup) == len(containers) == 2
+            and all(isinstance(row, dict) and isinstance(row.get("container"), str) for row in [*cleanup, *containers])
+            and all(row.get("status") == "removed" for row in cleanup), "Incomplete build and smoke container evidence")
+    names = {row["container"] for row in containers}
+    require(names == {row["container"] for row in cleanup}, "Image receipts must cover the build and smoke containers")
+    for role in ("build", "smoke"):
+        require(any(re.fullmatch(r"checkpoint-fuse-" + role + r"-[0-9a-f]{16}", name) for name in names),
+                "Image receipts must cover the build and smoke containers")
+    require(all(row["containerImageId"] == container_id and row["inspectedImageId"] == inspected
                     and image_digests(row["repoDigests"]) == digests for row in containers),
             "Helper build container image differs from the frozen runtime")
 

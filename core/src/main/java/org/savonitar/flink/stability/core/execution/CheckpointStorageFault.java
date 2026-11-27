@@ -175,19 +175,26 @@ public final class CheckpointStorageFault {
             require(sameExecution(r.readiness, armed.job()), "Execution changed before checkpoint trigger");
 
             // Exactly one submission, even if its response is lost. A failed trigger has no checkpoint ID.
-            captured(() -> {
-                try {
-                    require(flink.triggerCheckpoint(job, r.triggerId, left(deadline)).equals(r.triggerId),
+            try (var capture = flink.captureRawEvidence()) {
+                var budget = left(deadline);
+                try (java.io.Closeable retainSubmission = () -> {
+                    capture.retain();
+                    r.triggerSubmitEvidence = flink.latestCallEvidence();
+                }) {
+                    require(flink.triggerCheckpoint(job, r.triggerId, budget).equals(r.triggerId),
                             "Checkpoint trigger acknowledgement mismatch");
-                    return null;
-                } finally { r.triggerSubmitEvidence = flink.latestCallEvidence(); }
-            });
+                }
+            }
             do {
                 try (var capture = flink.captureRawEvidence()) {
-                    r.triggerResult = flink.checkpointStatus(job, r.triggerId, left(deadline));
-                    if (r.triggerResult.state() != FlinkCheckpointTrigger.State.IN_PROGRESS) capture.retain();
-                    else r.triggerResult = new FlinkCheckpointTrigger.Observation(r.triggerResult.state(),
-                            r.triggerResult.checkpointId(), r.triggerResult.failure());
+                    var result = flink.checkpointStatus(job, r.triggerId, left(deadline));
+                    if (result.state() != FlinkCheckpointTrigger.State.IN_PROGRESS) {
+                        capture.retain();
+                        r.triggerResult = result;
+                    } else {
+                        r.triggerResult = new FlinkCheckpointTrigger.Observation(result.state(),
+                                result.checkpointId(), result.failure());
+                    }
                 }
                 if (r.triggerResult.state() == FlinkCheckpointTrigger.State.IN_PROGRESS) pause(deadline);
             } while (r.triggerResult.state() == FlinkCheckpointTrigger.State.IN_PROGRESS);
@@ -230,16 +237,17 @@ public final class CheckpointStorageFault {
             FlinkJobObservation stopped;
             do {
                 try (var capture = flink.captureRawEvidence()) {
-                    stopped = flink.observe(job, left(deadline));
-                    if (stopped.activeSubtasks().isEmpty()
+                    var observed = flink.observe(job, left(deadline));
+                    if (observed.activeSubtasks().isEmpty()
                             && flink.checkpointHistory(job, left(deadline)).counts().inProgress() == 0) {
                         capture.retain();
+                        stopped = observed;
                         break;
                     }
                 }
                 pause(deadline);
             } while (true);
-            Sample dead = sample(r, Stage.STOPPED, job, deadline, started, stopped);
+            Sample dead = sample(r, Stage.STOPPED, job, deadline, started, () -> stopped);
             require(dead.job().activeSubtasks().isEmpty(), "Tasks remain active before healing");
             require(afterKillBoundary(failed.checkpoints(), dead.checkpoints(), r.checkpoint, beforeKill), "Checkpoint boundary changed before healing");
             requireArmed(dead.storage(), r.triggerId, r.readiness.target().runtimeId(), true);
@@ -259,23 +267,24 @@ public final class CheckpointStorageFault {
                     "TaskManager replacement identity is unconfirmed");
             while (true) {
                 try (var capture = flink.captureRawEvidence()) {
-                FlinkJobObservation observed = flink.observe(job, left(deadline));
-                var history = flink.checkpointHistory(job, left(deadline));
-                var trace = StateRecoveryEvidence.collect(runtime.flinkProvisioningEvidence(), runtime.flinkComponentLogs(), job.jobId());
-                r.recoveryTrace = trace;
-                var effect = TaskManagerKillEffect.evaluate(List.of(r.kill),
-                        Optional.of(new FlinkJobObservation.Attempt(Optional.of(observed), Optional.empty()))).getFirst();
-                r.recovery = StateRecoveryEvidence.evaluate(r.readiness, effect, trace);
-                if (r.recovery.confirmed() && r.recovery.restoredCheckpointId() == r.checkpoint
-                        && subsequentCheckpoint(history, trace, r.recovery, r.failedId)) {
-                    r.samples.add(new Sample(Stage.RECOVERED, r.samples.size() + 1, clock.getAsLong() - started,
-                            runtime.storageSnapshot(left(deadline)), history, observed));
-                    left(deadline);
-                    capture.retain();
-                    validate(r.snapshot());
-                    break;
-                }
-                require(!observed.state().terminal(), "Job terminated before checkpoint/state recovery proof completed");
+                    FlinkJobObservation observed = flink.observe(job, left(deadline));
+                    var history = flink.checkpointHistory(job, left(deadline));
+                    var trace = StateRecoveryEvidence.collect(runtime.flinkProvisioningEvidence(), runtime.flinkComponentLogs(), job.jobId());
+                    r.recoveryTrace = trace;
+                    var effect = TaskManagerKillEffect.evaluate(List.of(r.kill),
+                            Optional.of(new FlinkJobObservation.Attempt(Optional.of(observed), Optional.empty()))).getFirst();
+                    r.recovery = StateRecoveryEvidence.evaluate(r.readiness, effect, trace);
+                    if (r.recovery.confirmed() && r.recovery.restoredCheckpointId() == r.checkpoint
+                            && subsequentCheckpoint(history, trace, r.recovery, r.failedId)) {
+                        var recovered = new Sample(Stage.RECOVERED, r.samples.size() + 1, clock.getAsLong() - started,
+                                runtime.storageSnapshot(left(deadline)), history, observed);
+                        left(deadline);
+                        capture.retain();
+                        r.samples.add(recovered);
+                        validate(r.snapshot());
+                        break;
+                    }
+                    require(!observed.state().terminal(), "Job terminated before checkpoint/state recovery proof completed");
                 }
                 pause(deadline);
             }
@@ -293,26 +302,25 @@ public final class CheckpointStorageFault {
     }
 
     private Sample sample(Recorder r, Stage stage, FlinkJobHandle job, MonotonicDeadline deadline, long started) throws IOException {
-        return captured(() -> sampleUncaptured(r, stage, job, deadline, started, flink.observe(job, left(deadline))));
+        return sample(r, stage, job, deadline, started, () -> flink.observe(job, left(deadline)));
     }
 
     private Sample sample(Recorder r, Stage stage, FlinkJobHandle job, MonotonicDeadline deadline, long started,
-                          FlinkJobObservation observed) throws IOException {
-        return captured(() -> sampleUncaptured(r, stage, job, deadline, started, observed));
-    }
-
-    private Sample sampleUncaptured(Recorder r, Stage stage, FlinkJobHandle job, MonotonicDeadline deadline,
-                                   long started, FlinkJobObservation observed) throws IOException {
-        var history = flink.checkpointHistory(job, left(deadline));
-        var storage = runtime.storageSnapshot(left(deadline));
-        left(deadline);
+                          Observation<FlinkJobObservation> observe) throws IOException {
         boolean refresh = !r.samples.isEmpty() && r.samples.getLast().stage() == stage;
-        Sample value = new Sample(stage, refresh ? r.samples.size() : r.samples.size() + 1,
-                clock.getAsLong() - started, storage, history, observed);
+        Sample value = captured(() -> {
+            var observation = observe.read();
+            var history = flink.checkpointHistory(job, left(deadline));
+            var storage = runtime.storageSnapshot(left(deadline));
+            left(deadline);
+            return new Sample(stage, refresh ? r.samples.size() : r.samples.size() + 1,
+                    clock.getAsLong() - started, storage, history, observation);
+        });
         if (refresh) r.samples.set(r.samples.size() - 1, value);
         else r.samples.add(value);
-        require(history.jobId().equals(job.jobId()), "Checkpoint history belongs to another job");
-        require(storage.complete() && storage.diagnostics().isEmpty(), "Storage capture incomplete: " + storage.diagnostics());
+        require(value.checkpoints().jobId().equals(job.jobId()), "Checkpoint history belongs to another job");
+        require(value.storage().complete() && value.storage().diagnostics().isEmpty(),
+                "Storage capture incomplete: " + value.storage().diagnostics());
         return value;
     }
 
@@ -320,18 +328,8 @@ public final class CheckpointStorageFault {
 
     /** Selected proof and received error responses survive; ordinary poll candidates do not. */
     private <T> T captured(Observation<T> operation) throws IOException {
-        try (var capture = flink.captureRawEvidence()) {
-            try {
-                T value = operation.read();
-                capture.retain();
-                return value;
-            } catch (IOException | RuntimeException failure) {
-                try { capture.retain(); }
-                catch (IOException | RuntimeException retention) {
-                    if (retention != failure) failure.addSuppressed(retention);
-                }
-                throw failure;
-            }
+        try (var capture = flink.captureRawEvidence(); java.io.Closeable retain = capture::retain) {
+            return operation.read();
         }
     }
 
@@ -665,8 +663,7 @@ public final class CheckpointStorageFault {
                 && recovered.storage().instances().stream().filter(value -> value.instance().runtimeId().equals(replacement)
                     && value.instance().role() == FlinkComponentRole.TASK_MANAGER
                     && value.instance().logicalName().equals(newProcess.logicalName()) && value.instance().process().equals(newProcess.process())
-                    && !value.processDead() && value.status().state() == StorageFaultControl.State.HEALTHY
-                    && value.status().revision() == 0).count() == 1,
+                    && !value.processDead() && unfaultedInstance(value)).count() == 1,
                 "Replacement lacks a fresh healthy FUSE instance");
         for (var instance : recovered.storage().instances()) requireVerified(instance);
         require(recovered.checkpoints().latestRestored().filter(value -> value.id() == e.checkpointId()).isPresent()
@@ -682,19 +679,24 @@ public final class CheckpointStorageFault {
                 || !recovered.namespace().equals(finalSnapshot.namespace()) || !recovered.checkpointUri().equals(finalSnapshot.checkpointUri())
                 || !recovered.helperManifestSha256().equals(finalSnapshot.helperManifestSha256())
                 || recovered.instances().size() != finalSnapshot.instances().size()) return false;
+        String replacement = evidence.restart().replacementIdentity().orElseThrow().runtimeId();
+        if (finalSnapshot.instances().stream().noneMatch(instance ->
+                instance.instance().runtimeId().equals(replacement) && unfaultedInstance(instance))) return false;
         return evidence.samples().stream().flatMap(sample -> sample.storage().instances().stream()).allMatch(prior ->
                 finalSnapshot.instances().stream().anyMatch(last -> last.instance().equals(prior.instance())
                         && last.operations().containsAll(prior.operations()) && last.commands().containsAll(prior.commands())));
     }
 
     public static boolean healthyFinalCapture(StorageFaultControl.Snapshot snapshot) {
-        return completeFinalCapture(snapshot) && snapshot.instances().stream().allMatch(instance ->
-                instance.status().state() == StorageFaultControl.State.HEALTHY
-                        && instance.status().revision() == 0 && instance.status().faultId() == null
-                        && instance.operations().stream().allMatch(operation ->
-                                (operation.state() == StorageFaultControl.State.STARTING
-                                        || operation.state() == StorageFaultControl.State.HEALTHY)
-                                && operation.revision() == 0 && operation.faultId() == null && operation.errno() != 5));
+        return completeFinalCapture(snapshot) && snapshot.instances().stream().allMatch(CheckpointStorageFault::unfaultedInstance);
+    }
+
+    private static boolean unfaultedInstance(StorageFaultControl.InstanceEvidence instance) {
+        return instance.status().state() == StorageFaultControl.State.HEALTHY
+                && instance.status().revision() == 0 && instance.status().faultId() == null
+                && instance.operations().stream().allMatch(operation ->
+                        (operation.state() == StorageFaultControl.State.STARTING || operation.state() == StorageFaultControl.State.HEALTHY)
+                        && operation.revision() == 0 && operation.faultId() == null && operation.errno() != 5);
     }
 
     private static boolean completeFinalCapture(StorageFaultControl.Snapshot snapshot) {
