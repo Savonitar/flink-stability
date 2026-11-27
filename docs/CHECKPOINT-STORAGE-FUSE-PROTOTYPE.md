@@ -2,11 +2,11 @@
 
 [Final reports and archive](evidence/README.md) lists the committed qualification results
 and the downloadable pilot, build and review receipts. Historical receipt links
-open the tagged files at their archive member paths. Hashes in this guide identify
+open the archived files at the published commit. Hashes in this guide identify
 the raw originals stored locally under `jobs/`.
 
 The final strict-journal review rebuild on 29 October 2026 is
-[build 03](https://github.com/Savonitar/flink-stability/blob/checkpoint-storage-review-archive-20261030/docs/evidence/checkpoint-storage-helper-build-20261029-03/build-evidence.json),
+[build 03](https://github.com/Savonitar/flink-stability/blob/c92aa34ff403fdc17bd75dbdf3afd89984ec7cfc/docs/evidence/checkpoint-storage-helper-build-20261029-03/build-evidence.json),
 original manifest SHA-256
 `79653f4d614b7a86137f11d21f3e942b3637d6e7a1fde4ae9034628d53d2b0d1`.
 Successful operations outside the fault family and checkpoint reads no longer
@@ -25,7 +25,7 @@ See the [review verification](CHECKPOINT-STORAGE-REVIEW-VERIFICATION.md) for liv
 | `probe.jar` | `2fd880248a7515b08ee419e1ff875cc1edff8e0f784878aa55a0aaa0a1780983` |
 
 The earlier review rebuild on 29 October 2026 remains separately retained:
-[build 02 receipt](https://github.com/Savonitar/flink-stability/blob/checkpoint-storage-review-archive-20261030/docs/evidence/checkpoint-storage-helper-build-20261029-02/build-evidence.json),
+[build 02 receipt](https://github.com/Savonitar/flink-stability/blob/c92aa34ff403fdc17bd75dbdf3afd89984ec7cfc/docs/evidence/checkpoint-storage-helper-build-20261029-02/build-evidence.json),
 original manifest SHA-256
 `50721e4f8f3bd515ca9f445f7a96aee0d3f04da21448a744088bdd4045454e2d`.
 It contains aggregate IO counters, read forwarding after journal exhaustion,
@@ -42,7 +42,7 @@ and before source copy. Its observed store was classic `overlay2`.
 | `checkpoint-fuse-selftest` | `297b4070df3dfcfc6e82849f1024b55c4b4fd64f5cf61be997b46661876cc83a` |
 | `probe.jar` | `2fd880248a7515b08ee419e1ff875cc1edff8e0f784878aa55a0aaa0a1780983` |
 
-[Build 01](https://github.com/Savonitar/flink-stability/blob/checkpoint-storage-review-archive-20261030/docs/evidence/checkpoint-storage-helper-build-20261029-01/build-evidence.json)
+[Build 01](https://github.com/Savonitar/flink-stability/blob/c92aa34ff403fdc17bd75dbdf3afd89984ec7cfc/docs/evidence/checkpoint-storage-helper-build-20261029-01/build-evidence.json)
 retains its selftest compilation failure and successful cleanup. The corrected
 build used a new directory. These build/smoke checks do not mount FUSE or qualify
 an integrated Flink campaign; the 27 October results below retain their original
@@ -267,13 +267,13 @@ activation property was unset. This includes 17 focused Java probe tests.
 41 probe/qualifier tests and 15 builder tests. Native build checks and the live
 Docker observations are reported separately below.
 
-[Retained commands and test results](https://github.com/Savonitar/flink-stability/blob/checkpoint-storage-review-archive-20261030/docs/evidence/checkpoint-storage-checks-20261027-01/checks.json)
+[Retained commands and test results](https://github.com/Savonitar/flink-stability/blob/c92aa34ff403fdc17bd75dbdf3afd89984ec7cfc/docs/evidence/checkpoint-storage-checks-20261027-01/checks.json)
 link to the complete Maven/Python output. Documentation links and
 `git diff --check` passed. No normal CI check starts FUSE or requires Docker.
 
 ## Retained artifacts and observed environment
 
-The final helper is [build 03](https://github.com/Savonitar/flink-stability/blob/checkpoint-storage-review-archive-20261030/docs/evidence/checkpoint-storage-helper-build-20261027-03/build-evidence.json).
+The final helper is [build 03](https://github.com/Savonitar/flink-stability/blob/c92aa34ff403fdc17bd75dbdf3afd89984ec7cfc/docs/evidence/checkpoint-storage-helper-build-20261027-03/build-evidence.json).
 It passed 243 native core/jail checks in the pristine image, plus the Java 17
 probe exchange under UID/GID `9999:9999` with effective capabilities zero.
 These build checks do not themselves mount FUSE. The dependency-lock SHA-256 is
@@ -305,18 +305,18 @@ been performed.
 
 Earlier artifacts remain immutable:
 
-- [Build 01](https://github.com/Savonitar/flink-stability/blob/checkpoint-storage-review-archive-20261030/docs/evidence/checkpoint-storage-helper-build-20261027-01/build-evidence.json)
+- [Build 01](https://github.com/Savonitar/flink-stability/blob/c92aa34ff403fdc17bd75dbdf3afd89984ec7cfc/docs/evidence/checkpoint-storage-helper-build-20261027-01/build-evidence.json)
   passed its original checks before journal reservation hardening.
-- [Build 02](https://github.com/Savonitar/flink-stability/blob/checkpoint-storage-review-archive-20261030/docs/evidence/checkpoint-storage-helper-build-20261027-02/build-evidence.json)
+- [Build 02](https://github.com/Savonitar/flink-stability/blob/c92aa34ff403fdc17bd75dbdf3afd89984ec7cfc/docs/evidence/checkpoint-storage-helper-build-20261027-02/build-evidence.json)
   passed after that hardening. Build 03 additionally contains namespace-before-fault
   matching and the builder's pinned-image download fallback.
-- [Pilot 01](https://github.com/Savonitar/flink-stability/blob/checkpoint-storage-review-archive-20261030/docs/evidence/checkpoint-storage-probe-pilot-20261027-01/result.summary.json)
+- [Pilot 01](https://github.com/Savonitar/flink-stability/blob/c92aa34ff403fdc17bd75dbdf3afd89984ec7cfc/docs/evidence/checkpoint-storage-probe-pilot-20261027-01/result.summary.json)
   failed when runtime `chmod` of copied artifacts was denied under reduced
   capabilities. The adapter now verifies prepared file modes without that chmod.
-- [Pilot 02](https://github.com/Savonitar/flink-stability/blob/checkpoint-storage-review-archive-20261030/docs/evidence/checkpoint-storage-probe-pilot-20261027-02/result.summary.json)
+- [Pilot 02](https://github.com/Savonitar/flink-stability/blob/c92aa34ff403fdc17bd75dbdf3afd89984ec7cfc/docs/evidence/checkpoint-storage-probe-pilot-20261027-02/result.summary.json)
   failed when cancellation attempted to signal the JVM across UIDs. Cancellation
   now sends the signal as the JVM's own UID.
-- [Qualification attempt 01](https://github.com/Savonitar/flink-stability/blob/checkpoint-storage-review-archive-20261030/docs/evidence/checkpoint-storage-probe-20261027-01/result.summary.json)
+- [Qualification attempt 01](https://github.com/Savonitar/flink-stability/blob/c92aa34ff403fdc17bd75dbdf3afd89984ec7cfc/docs/evidence/checkpoint-storage-probe-20261027-01/result.summary.json)
   completed the seven cases, then failed the capability spelling check described
   above. Read-only reevaluation with the exact alias fix recognizes the seven
   cases; the stored failed result is preserved and is not relabeled as PASS.

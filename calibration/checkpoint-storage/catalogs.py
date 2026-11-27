@@ -81,6 +81,7 @@ def module(name, path):
 
 
 inventory = module("inventory", RECIPE / "inventory.py")
+audit = module("storage_audit", RECIPE / "audit.py")
 
 
 def relative(value):
@@ -138,7 +139,7 @@ setup:
           - {{ name: output, partitions: 1, replication_factor: 1 }}
   flink:
     image: {quote(identity['flinkImageReference'])}
-    image_id: {quote(identity['flinkImageId'])}
+    image_id: {quote(helper['imageId'])}
     jobmanagers: 1
     taskmanagers: 1
 subject:
@@ -210,8 +211,8 @@ def freeze(parent_manifest, references, output, framework_inputs, *, root=ROOT, 
     helper_root = parent_manifest.parent / relative(helper["path"])
     helper_bytes = read(helper_root / "build-evidence.json", root, helper["manifestSha256"])
     helper_build = decode(helper_bytes)
+    audit.verify_helper_build_image(helper_build, helper["imageId"], identity["flinkImageId"])
     require(helper_build["status"] == "built" and helper_build["files"] == helper["files"]
-            and helper_build["imageId"] == helper["imageId"] == identity["flinkImageId"]
             and helper_build["platform"] == helper["platform"] == "linux/arm64", "Helper identity differs")
     require(set(helper["files"]) == {"checkpoint-fuse", "checkpoint-fuse-selftest", "probe.jar"}, "Unexpected helper bundle files")
     files["artifacts/helper/build-evidence.json"] = helper_bytes
@@ -344,7 +345,8 @@ def validate_frozen(batch):
         require(set(receipt) == {"path", "sha256"} and receipt["path"] == "evidence/platform.json", "Invalid platform receipt")
         require(isinstance(load(batch / receipt["path"], batch, receipt["sha256"]), dict), "Invalid platform evidence")
     helper = manifest["helperBundle"]
-    read(batch / relative(helper["path"]) / "build-evidence.json", batch, helper["manifestSha256"])
+    helper_build = load(batch / relative(helper["path"]) / "build-evidence.json", batch, helper["manifestSha256"])
+    audit.verify_helper_build_image(helper_build, helper["imageId"], manifest["runtimeIdentity"]["flinkImageId"])
     for name, value in helper["files"].items():
         read(batch / helper["path"] / "bundle" / relative(name), batch, value)
     framework = load(batch / manifest["frameworkFreeze"]["path"], batch, manifest["frameworkFreeze"]["sha256"])

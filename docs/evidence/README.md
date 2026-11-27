@@ -17,12 +17,14 @@ combines 15 source receipts and records a hash for each. The
 
 ## Historical review archive
 
-[Download the sanitized evidence archive](https://github.com/Savonitar/flink-stability/releases/download/checkpoint-storage-review-archive-20261030/checkpoint-storage-review-evidence-20261030.tar.gz)
-or [browse its files at the release tag](https://github.com/Savonitar/flink-stability/tree/checkpoint-storage-review-archive-20261030/docs/evidence).
+Browse the [files at the published commit](https://github.com/Savonitar/flink-stability/tree/c92aa34ff403fdc17bd75dbdf3afd89984ec7cfc/docs/evidence)
+or [download the archive in a browser](https://github.com/Savonitar/flink-stability/releases/download/checkpoint-storage-review-archive-20261030/checkpoint-storage-review-evidence-20261030.tar.gz).
+The command below downloads the same bytes by the numeric ID in the
+[asset metadata](https://api.github.com/repos/Savonitar/flink-stability/releases/assets/711325010).
 The archive contains the original published copies of all 74 receipts and
 summaries, their directory indexes and the full publication manifest. These
 include pilot failures, build and cleanup receipts, and subsequent re-audits.
-Each tagged file has the same repository-relative path inside the archive.
+Each published file has the same repository-relative path inside the archive.
 The five pre-existing Kafka lifecycle files are available separately above.
 
 | Archive | Integrity |
@@ -32,10 +34,17 @@ The five pre-existing Kafka lifecycle files are available separately above.
 | Member inventory | `ARCHIVE-INVENTORY.json` lists the path, byte size and SHA-256 of all 103 historical files. |
 | Original publication manifest | `docs/evidence/checkpoint-storage-publication-manifest.json` records the published hash, original receipt identity and fields omitted during publication. |
 
-After downloading the archive, verify its digest and inspect any receipt by member path:
+The archive was assembled from local commit `a827fca4d645bfe517f6cf3762c197588b3a7c3e`.
+Its tree `e663bc3fef3cb4511d99b81cd05eb36c86cb6329` is also the tree of the
+published commit recorded above.
+
+Download the asset, verify its digest and inspect a receipt by member path.
 
 ```sh
-shasum -a 256 checkpoint-storage-review-evidence-20261030.tar.gz
+curl --fail --location --header 'Accept: application/octet-stream' \
+  https://api.github.com/repos/Savonitar/flink-stability/releases/assets/711325010 \
+  --output checkpoint-storage-review-evidence-20261030.tar.gz
+echo 'e831b0454b26f4003300a640a6809bb544b1b3c9c4fa45f0e385fdd893d9ab22  checkpoint-storage-review-evidence-20261030.tar.gz' | shasum -a 256 -c -
 tar -xOzf checkpoint-storage-review-evidence-20261030.tar.gz ARCHIVE-INVENTORY.json
 tar -xOzf checkpoint-storage-review-evidence-20261030.tar.gz docs/evidence/checkpoint-storage-review-fixes-20261027-01/re-audit-final.md
 ```
@@ -47,4 +56,5 @@ binaries and original logs stay in local `jobs/`. Replaying the source-response
 audit requires those raw files.
 
 For documentation changes, run `python3 -B tools/check_doc_links.py` after staging
-the intended paths. The checker verifies tracked relative links locally.
+the intended paths. The checker verifies tracked targets, the archive commit
+and member paths, and the release asset URL against the publication manifest.

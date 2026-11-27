@@ -56,7 +56,7 @@ final class StatePrefixPlanCompiler {
     }
 
     private static boolean hasKill(JsonNode node) {
-        if (node.isObject() && node.has("kill")) return true;
+        if (node.has("kill") || node.path("network_fault").has("restart")) return true;
         if (node.isContainerNode()) for (JsonNode child : node) if (hasKill(child)) return true;
         return false;
     }

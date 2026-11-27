@@ -54,7 +54,7 @@ class ActualBuildOrderingTest(unittest.TestCase):
             filename = "pool/main/f/fixture/" + name + ".deb"
             lock["packages"].append(dict(package=name, version="1", architecture="arm64", size=len(data),
                 sha256=builder.sha256(path), filename=filename,
-                url="https://ports.ubuntu.com/ubuntu-ports/" + filename))
+                url=builder.PACKAGE_URL_ROOT + filename))
             lock["roots"][name] = "1"
         (native / "dependencies.json").write_text(json.dumps(lock))
         image = dict(Id=builder.IMAGE_ID, Os="linux", Architecture="arm64", RepoDigests=[builder.IMAGE_DIGEST])

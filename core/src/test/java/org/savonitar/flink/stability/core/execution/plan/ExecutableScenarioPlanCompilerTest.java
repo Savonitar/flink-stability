@@ -39,6 +39,7 @@ import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -80,6 +81,23 @@ class ExecutableScenarioPlanCompilerTest {
             ((ObjectNode) document.at("/workload/jobs/0/behavior")).put("key_count", 16);
         }));
         assertEquals(10, control.input().totalRecords());
+    }
+
+    @Test void proxyRestartRequiresEnoughInputForEachRestoredKey() {
+        Consumer<ObjectNode> withRestart = document -> {
+            keyedPrefix(document);
+            dropFault(document, "drop-response").putObject("restart").put("component", "taskmanager");
+        };
+        var failure = assertThrows(SpecificationException.class, () -> compiler.compile(resolved(withRestart)));
+        assertEquals(Stage.RUNNER_CAPABILITY, failure.stage());
+        assertTrue(failure.diagnostics().stream().anyMatch(issue -> issue.code().equals("runner.state-prefix.input-too-small")));
+
+        assertDoesNotThrow(() -> compiler.compile(resolved(withRestart.andThen(document ->
+                ((ObjectNode) document.at("/setup/kafka/clusters/main/topics/0/input_source")).put("total", 16)))));
+        assertDoesNotThrow(() -> compiler.compile(resolved(document -> {
+            keyedPrefix(document);
+            dropFault(document, "drop-response");
+        })));
     }
 
     @Test void keyedPrefixRejectsUnsupportedTopologiesBeforeArtifacts() {

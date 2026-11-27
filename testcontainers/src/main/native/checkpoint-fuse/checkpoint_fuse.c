@@ -21,19 +21,18 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-struct handle { int fd; DIR *directory; bool virtual_root; char path[CF_PATH_MAX + 1]; };
 static struct cf_state state;
 static struct cj_jail jail;
 static struct fuse *filesystem;
 static atomic_bool mounted;
-static unsigned int view_uid, view_gid, handles;
+static unsigned int view_uid, view_gid;
 static int listener = -1;
 static pthread_t loop_thread;
 
 static const char *relative(const char *path) { return !path || !strcmp(path, "/") ? "." : path + 1; }
-static struct handle *handle_of(struct fuse_file_info *info) { return info ? (struct handle *) (uintptr_t) info->fh : NULL; }
+static struct cj_handle *handle_of(struct fuse_file_info *info) { return info ? (struct cj_handle *) (uintptr_t) info->fh : NULL; }
 static const char *effective_path(const char *path, struct fuse_file_info *info) {
-    struct handle *h = handle_of(info);
+    struct cj_handle *h = handle_of(info);
     return path ? path : h ? h->path : "/";
 }
 
@@ -68,7 +67,7 @@ static void view_attributes(const char *path, struct stat *attributes) {
 static int get_attributes(const char *path, struct stat *attributes, struct fuse_file_info *info) {
     path = effective_path(path, info);
     int result = begin(path, NULL);
-    struct handle *h = handle_of(info);
+    struct cj_handle *h = handle_of(info);
     if (!result) {
         if (h && !h->virtual_root) result = fstat(h->fd, attributes) == 0 ? cj_type(attributes) : -errno;
         else result = cj_lstat(&jail, path, attributes);
@@ -77,44 +76,33 @@ static int get_attributes(const char *path, struct stat *attributes, struct fuse
     return finish(path, "getattr", NULL, result, 0, 0, -1);
 }
 
-static int new_handle(const char *path, int fd, struct fuse_file_info *info, bool directory, bool root) {
-    if (handles >= 256) { if (fd >= 0) close(fd); return -EMFILE; }
-    struct handle *h = calloc(1, sizeof(*h));
-    if (!h) { if (fd >= 0) close(fd); return -ENOMEM; }
-    h->fd = fd; h->virtual_root = root; strcpy(h->path, path);
-    if (directory && !root) {
-        h->directory = fdopendir(fd);
-        if (!h->directory) { int error = errno; close(fd); free(h); return -error; }
-    }
-    info->fh = (uint64_t) (uintptr_t) h;
-    info->direct_io = 1; info->keep_cache = 0;
-    ++handles;
+static int open_handle(const char *path, int flags, mode_t mode, struct fuse_file_info *info) {
+    struct cj_handle *handle;
+    int result = cj_open_handle(&jail, path, flags, mode, &handle);
+    if (result != 0) return result;
+    info->fh = (uint64_t) (uintptr_t) handle;
+    info->direct_io = 1;
+    info->keep_cache = 0;
     return 0;
 }
 
 static int open_file(const char *path, struct fuse_file_info *info) {
     const char *family = info->flags & O_TRUNC ? "write" : NULL;
     int result = begin(path, family);
-    if (!result) {
-        int fd = cj_open(&jail, path, info->flags & ~(O_CREAT | O_EXCL), 0);
-        result = fd < 0 ? fd : new_handle(path, fd, info, false, false);
-    }
+    if (!result) result = open_handle(path, info->flags & ~(O_CREAT | O_EXCL), 0, info);
     return finish(path, family ? "open-trunc" : "open", family, result, 0, 0, -1);
 }
 
 static int create_file(const char *path, mode_t mode, struct fuse_file_info *info) {
     int result = begin(path, "create");
-    if (!result) {
-        int fd = cj_open(&jail, path, info->flags | O_CREAT, mode);
-        result = fd < 0 ? fd : new_handle(path, fd, info, false, false);
-    }
+    if (!result) result = open_handle(path, info->flags | O_CREAT, mode, info);
     return finish(path, "create", "create", result, 0, 0, -1);
 }
 
 static int read_file(const char *path, char *buffer, size_t size, off_t offset, struct fuse_file_info *info) {
     path = effective_path(path, info);
     int result = begin(path, NULL);
-    struct handle *h = handle_of(info);
+    struct cj_handle *h = handle_of(info);
     if (!result && (!h || h->directory || h->virtual_root || size > INT_MAX || offset < 0)) result = -EINVAL;
     if (!result) { ssize_t count = pread(h->fd, buffer, size, offset); result = count < 0 ? -errno : (int) count; }
     return finish(path, "read", NULL, result, size, result > 0 ? (uint64_t) result : 0, -1);
@@ -123,7 +111,7 @@ static int read_file(const char *path, char *buffer, size_t size, off_t offset, 
 static int write_file(const char *path, const char *buffer, size_t size, off_t offset, struct fuse_file_info *info) {
     path = effective_path(path, info);
     int result = begin(path, "write");
-    struct handle *h = handle_of(info);
+    struct cj_handle *h = handle_of(info);
     if (!result && (!h || h->directory || h->virtual_root || size > INT_MAX || offset < 0)) result = -EINVAL;
     if (!result) { ssize_t count = pwrite(h->fd, buffer, size, offset); result = count < 0 ? -errno : (int) count; }
     return finish(path, "write", "write", result, size, result > 0 ? (uint64_t) result : 0, -1);
@@ -132,7 +120,7 @@ static int write_file(const char *path, const char *buffer, size_t size, off_t o
 static int sync_file(const char *path, int datasync, struct fuse_file_info *info) {
     path = effective_path(path, info);
     int result = begin(path, NULL);
-    struct handle *h = handle_of(info);
+    struct cj_handle *h = handle_of(info);
     if (!result && !h) result = -EBADF;
     if (!result) {
         int fd = h->virtual_root ? jail.backing_fd : h->fd;
@@ -144,7 +132,7 @@ static int sync_file(const char *path, int datasync, struct fuse_file_info *info
 static int flush_file(const char *path, struct fuse_file_info *info) {
     path = effective_path(path, info);
     int result = begin(path, NULL);
-    struct handle *h = handle_of(info);
+    struct cj_handle *h = handle_of(info);
     if (!result && !h) result = -EBADF;
     if (!result) {
         int duplicate = dup(h->fd);
@@ -158,22 +146,18 @@ static int release_file(const char *path, struct fuse_file_info *info) {
     path = effective_path(path, info);
     char retained[CF_PATH_MAX + 1]; snprintf(retained, sizeof(retained), "%s", path);
     int result = begin(path, NULL);
-    struct handle *h = handle_of(info);
+    struct cj_handle *h = handle_of(info);
     if (h) {
-        int closed = h->directory ? closedir(h->directory) : h->fd >= 0 ? close(h->fd) : 0;
-        if (closed != 0 && !result) result = -errno;
-        free(h); info->fh = 0; --handles;
+        int closed = cj_release_handle(&jail, h);
+        info->fh = 0;
+        if (!result) result = closed;
     } else if (!result) result = -EBADF;
     return finish(retained, "release", NULL, result, 0, 0, -1);
 }
 
 static int open_directory(const char *path, struct fuse_file_info *info) {
     int result = begin(path, NULL);
-    if (!result) {
-        bool root = !strcmp(path, "/");
-        int fd = root ? -1 : cj_open(&jail, path, O_RDONLY | O_DIRECTORY, 0);
-        result = !root && fd < 0 ? fd : new_handle(path, fd, info, true, root);
-    }
+    if (!result) result = open_handle(path, O_RDONLY | O_DIRECTORY, 0, info);
     return finish(path, "opendir", NULL, result, 0, 0, -1);
 }
 
@@ -182,7 +166,7 @@ static int read_directory(const char *path, void *buffer, fuse_fill_dir_t fill, 
     (void) flags;
     path = effective_path(path, info);
     int result = begin(path, NULL);
-    struct handle *h = handle_of(info);
+    struct cj_handle *h = handle_of(info);
     if (!result && (!h || offset < 0)) result = -EINVAL;
     if (!result && h->virtual_root) {
         const char *names[] = {".", "..", jail.namespace_name};
@@ -260,7 +244,7 @@ static int rename_path(const char *source, const char *target, unsigned int flag
 static int truncate_file(const char *path, off_t size, struct fuse_file_info *info) {
     path = effective_path(path, info);
     int result = begin(path, "write");
-    struct handle *h = handle_of(info);
+    struct cj_handle *h = handle_of(info);
     if (!result && size < 0) result = -EINVAL;
     if (!result) {
         int fd = h ? h->fd : cj_open(&jail, path, O_WRONLY, 0);
@@ -273,7 +257,7 @@ static int truncate_file(const char *path, off_t size, struct fuse_file_info *in
 static int chmod_file(const char *path, mode_t mode, struct fuse_file_info *info) {
     path = effective_path(path, info);
     int result = begin_mutation(path, NULL);
-    struct handle *h = handle_of(info);
+    struct cj_handle *h = handle_of(info);
     if (!result && (!strcmp(path, "/") || cj_namespace_root(&jail, path))) result = -EPERM;
     if (!result) {
         int fd = h ? h->fd : cj_open(&jail, path, O_RDONLY | O_NONBLOCK, 0);
@@ -296,7 +280,7 @@ static int chown_file(const char *path, uid_t uid, gid_t gid, struct fuse_file_i
 static int change_times(const char *path, const struct timespec times[2], struct fuse_file_info *info) {
     path = effective_path(path, info);
     int result = begin_mutation(path, NULL);
-    struct handle *h = handle_of(info);
+    struct cj_handle *h = handle_of(info);
     if (!result) {
         bool namespace_root = cj_namespace_root(&jail, path);
         int fd = h ? h->fd : namespace_root ? dup(jail.namespace_fd) : cj_open(&jail, path, O_RDONLY | O_NONBLOCK, 0);

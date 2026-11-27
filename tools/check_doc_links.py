@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
-"""Check local Markdown links in tracked docs against the tracked repository.
+"""Check local Markdown links and this project's historical evidence links.
 
 No network requests are made. Ignored/untracked files (including local jobs/)
 cannot satisfy a link. Fragments are checked against Markdown heading anchors;
 non-Markdown fragments are left to their format's viewer.
+Historical links are checked against the tracked publication manifest, including
+the commit, archive members and release asset. This works in shallow clones.
 """
 from __future__ import annotations
 
 import argparse
 import html
+import json
 import posixpath
 import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import SplitResult, unquote, urlsplit
+
+MANIFEST = "docs/evidence/checkpoint-storage-publication-manifest.json"
+REPOSITORY = "/Savonitar/flink-stability"
 
 
 @dataclass(frozen=True)
@@ -129,12 +135,82 @@ def tracked_files(root: Path) -> set[str]:
     return set(output.decode("utf-8").rstrip("\0").split("\0")) - {""}
 
 
+def archive_target(url: SplitResult, published: str | None) -> tuple[str, str, str] | None:
+    path = unquote(url.path)
+    if url.hostname == "api.github.com" and path.casefold().startswith(
+            f"/repos{REPOSITORY}/releases/assets/".casefold()):
+        return "asset", "", ""
+    if url.hostname != "github.com" or not path.casefold().startswith(REPOSITORY.casefold() + "/"):
+        return None
+    parts = path[len(REPOSITORY) + 1:].split("/", 2)
+    if len(parts) == 3:
+        kind, revision, target = parts
+        if kind in {"blob", "tree"} and (revision == published or target.rstrip("/") == "docs/evidence"
+                                         or target.startswith("docs/evidence/")):
+            return kind, revision, target
+        if (kind, revision) == ("releases", "download") and "checkpoint-storage-review-" in target:
+            return "download", "", target
+    return None
+
+
+@dataclass(frozen=True)
+class EvidenceArchive:
+    commit: str
+    members: set[str]
+    asset_url: str
+    download_path: str
+
+    @classmethod
+    def read(cls, root: Path, tracked: set[str]) -> EvidenceArchive:
+        path = root / MANIFEST
+        if MANIFEST not in tracked or any(p.is_symlink() for p in [path, *path.parents]):
+            raise ValueError("expected a tracked, regular publication manifest")
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        archive = manifest["archive"]
+        commit = archive["historicalPublicationCommit"]
+        if not re.fullmatch("[0-9a-f]{40}", commit) or archive["releaseTagCommit"] != commit:
+            raise ValueError("archive publication commit differs from the recorded release commit")
+        if not re.fullmatch(r"https://api\.github\.com/repos/Savonitar/flink-stability/releases/assets/[0-9]+",
+                            archive["assetApiUrl"]):
+            raise ValueError("expected a numeric GitHub release asset URL")
+        members = [*archive["earlierIndexMembers"], *archive["archiveOnlyMembers"],
+                   *(entry["archiveMember"] for entry in manifest["entries"])]
+        if len(members) != len(set(members)) or len(members) != archive["inventory"]["sourceFiles"]:
+            raise ValueError("archive member inventory differs from the recorded file count")
+        download_path = archive["releaseTag"] + "/" + archive["asset"]
+        if archive["url"] != f"https://github.com{REPOSITORY}/releases/download/{download_path}":
+            raise ValueError("release download URL differs from its recorded tag and asset name")
+        return cls(commit, set(members), archive["assetApiUrl"], download_path)
+
+    def check(self, url: SplitResult, kind: str, revision: str, target: str) -> None:
+        if url.scheme != "https" or url.netloc != url.hostname:
+            raise ValueError("expected a direct HTTPS archive link")
+        if kind == "asset":
+            if url.geturl() != self.asset_url:
+                raise ValueError("release asset URL differs from the publication manifest")
+        elif kind == "download":
+            if target != self.download_path:
+                raise ValueError("release download differs from the publication manifest")
+        elif revision != self.commit:
+            raise ValueError("archive link must use the full published commit")
+        elif kind == "blob" and target not in self.members:
+            raise ValueError("file is absent from the archive inventory")
+        elif kind == "tree" and not any(name.startswith(target.rstrip("/") + "/") for name in self.members):
+            raise ValueError("directory is absent from the archive inventory")
+
+
 def check(root: Path, tracked: set[str] | None = None) -> tuple[int, list[str]]:
     root = root.resolve()
     tracked = tracked_files(root) if tracked is None else tracked
     errors: list[str] = []
     checked = 0
     anchor_cache: dict[str, set[str]] = {}
+    archive = None
+    if MANIFEST in tracked:
+        try:
+            archive = EvidenceArchive.read(root, tracked)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            errors.append(f"{MANIFEST}: {error}")
     for name in sorted(p for p in tracked if p.startswith("docs/") and p.endswith(".md")):
         source = root / name
         if any(parent.is_symlink() for parent in [source, *source.parents] if parent != root.parent):
@@ -145,10 +221,20 @@ def check(root: Path, tracked: set[str] | None = None) -> tuple[int, list[str]]:
             continue
         for link in links(source.read_text(encoding="utf-8")):
             url = urlsplit(link.target)
+            prefix = f"{name}:{link.line}: {link.target}: "
+            historical = archive_target(url, archive.commit if archive else None)
+            if historical is not None:
+                checked += 1
+                try:
+                    if archive is None:
+                        raise ValueError("missing or invalid tracked publication manifest")
+                    archive.check(url, *historical)
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    errors.append(prefix + str(error))
+                continue
             if url.scheme in {"http", "https", "mailto", "data"} or link.target.startswith("//"):
                 continue
             checked += 1
-            prefix = f"{name}:{link.line}: {link.target}: "
             decoded = unquote(url.path)
             if url.scheme or decoded.startswith("/") or "\\" in decoded or "\0" in decoded:
                 errors.append(prefix + "absolute or unsupported local target")
@@ -184,7 +270,7 @@ def main() -> int:
     count, errors = check(args.root)
     for error in errors:
         print(error)
-    print(f"Checked {count} local documentation links; {len(errors)} error(s).")
+    print(f"Checked {count} local and archive documentation links; {len(errors)} error(s).")
     return 1 if errors else 0
 
 

@@ -104,9 +104,11 @@ final class ProxyFaultInjector implements ExecutablePhaseExecutor.NetworkFaults 
         };
         // The filter measures this budget from arm on its own monotonic clock. Harness
         // scheduling and delayed file visibility cannot turn a late drop into a trigger.
-        await(faultId, fault.triggerDeadline(), lines -> all(lines, droppedEvent).stream()
-                .filter(drop -> qualified(drop, fault))
-                .count() >= fault.occurrences());
+        if (!afterArmed.skipped()) {
+            await(faultId, fault.triggerDeadline(), lines -> all(lines, droppedEvent).stream()
+                    .filter(drop -> qualified(drop, fault))
+                    .count() >= fault.occurrences());
+        }
 
         Files.delete(rule);
         List<JsonNode> recorded = await(faultId, ACKNOWLEDGEMENT_TIMEOUT,

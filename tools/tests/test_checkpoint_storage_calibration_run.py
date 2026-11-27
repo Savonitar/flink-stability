@@ -205,6 +205,7 @@ class CheckpointStorageCatalogTest(unittest.TestCase):
     def test_frozen_inventory_rejects_unlisted_files_and_bytecode_everywhere(self):
         additions = ("evidence/recipe/x.pyc", "evidence/extra.json", "catalogs/correct-eio/extra.yaml",
                      "framework/extra.jar", "unlisted-report.json", "evidence/recipe/__pycache__/x.pyc",
+                     ".flink-stability/artifacts/prepared/residue.jar", ".flink-stability/unexpected/file",
                      "attempts/correct-eio/run-1/__pycache__/x.pyc", "validation/correct-eio/__pycache__/x.pyc")
         for extra in additions:
             with self.subTest(extra=extra), tempfile.TemporaryDirectory() as temporary:
@@ -223,6 +224,13 @@ class CheckpointStorageCatalogTest(unittest.TestCase):
                          "validation/correct-eio/stdout.json"):
                 put(fixture.output / name, {})
             catalogs.validate_frozen(fixture.output)
+            staging = fixture.output / ".flink-stability/artifacts/prepared"
+            staging.mkdir(parents=True)
+            catalogs.validate_frozen(fixture.output)
+            (staging / "plan-abandoned").mkdir()
+            with self.assertRaisesRegex(ValueError, "Unexpected directory"):
+                catalogs.validate_frozen(fixture.output)
+            (staging / "plan-abandoned").rmdir()
             (fixture.output / "evidence/unlisted-empty-directory").mkdir()
             with self.assertRaisesRegex(ValueError, "Unexpected directory"):
                 catalogs.validate_frozen(fixture.output)
@@ -372,6 +380,8 @@ class CheckpointStorageRunnerTest(unittest.TestCase):
                 calls = []
                 def execute(argv, directory, environment, timeout):
                     if "validate" in argv:
+                        artifact_root = Path(argv[argv.index("--artifact-root") + 1])
+                        (artifact_root / ".flink-stability/artifacts/prepared").mkdir(parents=True, exist_ok=True)
                         put(directory / "stdout.json", b"valid generated plan\n")
                         put(directory / "stderr.log", b"")
                         put(directory / "exit-code.txt", b"0\n")

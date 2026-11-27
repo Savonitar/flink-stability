@@ -49,7 +49,7 @@ Its fixed-clock aggregation case performs 100,000 successful metadata callbacks
 with 100 SUMMARY entries plus the two startup entries. Live mount behavior and
 the daemon binary are checked separately in a fresh pinned-image helper build.
 
-The lock's `signedIndexSha256` identifies the Ubuntu indexes used to derive it.
-Each fresh build retrieves the recorded HTTPS URLs, checks the archived package
-metadata, sizes and hashes, and installs the verified local files after disconnecting
-the build container. Package selection uses the lock even when the live index changes.
+The lock's `sources` and `signedIndexSha256` identify the original Ubuntu indexes
+used to select the packages. Each fresh build retrieves the locked packages from
+the Ubuntu archive snapshot at `20261030T000000Z`, verifies their metadata, sizes
+and SHA-256 hashes, and disconnects the build container before installation.

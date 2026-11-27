@@ -676,7 +676,7 @@ public final class CheckpointStorageFault {
     }
 
     public static boolean finalConfirmed(Evidence evidence, StorageFaultControl.Snapshot finalSnapshot) {
-        if (!evidence.confirmed() || !healthyFinalCapture(finalSnapshot)) return false;
+        if (!evidence.confirmed() || !completeFinalCapture(finalSnapshot)) return false;
         var recovered = evidence.samples().getLast().storage();
         if (!recovered.attemptId().equals(finalSnapshot.attemptId()) || !recovered.storageId().equals(finalSnapshot.storageId())
                 || !recovered.namespace().equals(finalSnapshot.namespace()) || !recovered.checkpointUri().equals(finalSnapshot.checkpointUri())
@@ -688,6 +688,16 @@ public final class CheckpointStorageFault {
     }
 
     public static boolean healthyFinalCapture(StorageFaultControl.Snapshot snapshot) {
+        return completeFinalCapture(snapshot) && snapshot.instances().stream().allMatch(instance ->
+                instance.status().state() == StorageFaultControl.State.HEALTHY
+                        && instance.status().revision() == 0 && instance.status().faultId() == null
+                        && instance.operations().stream().allMatch(operation ->
+                                (operation.state() == StorageFaultControl.State.STARTING
+                                        || operation.state() == StorageFaultControl.State.HEALTHY)
+                                && operation.revision() == 0 && operation.faultId() == null && operation.errno() != 5));
+    }
+
+    private static boolean completeFinalCapture(StorageFaultControl.Snapshot snapshot) {
         if (snapshot == null || !snapshot.complete() || !snapshot.quiescent() || !snapshot.diagnostics().isEmpty()
                 || snapshot.instances().isEmpty() || snapshot.instances().stream().anyMatch(value -> !value.processDead())) return false;
         try {

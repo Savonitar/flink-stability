@@ -522,6 +522,18 @@ class QualificationTest(unittest.TestCase):
                 mutate(self.evidence.report["instances"]["a"]["inspection"])
                 self.reject()
 
+    def test_image_index_pin_needs_an_inspection_of_the_container_image_id(self):
+        instance = self.evidence.report["instances"]["a"]
+        config = "sha256:" + "9" * 64
+        instance["inspection"]["Image"] = config
+        instance["inspection"]["Config"]["Image"] = IMAGE
+        instance["imageInspection"] = dict(self.evidence.report["image"], queriedImageId=config)
+        self.assertEqual(7, len(self.qualify()))
+        for field, value in (("queriedImageId", IMAGE), ("RepoDigests", ["flink@" + config]),
+                             ("Architecture", "amd64"), ("Id", "sha256:" + "8" * 64)):
+            with self.subTest(field=field), patch.dict(instance["imageInspection"], {field: value}):
+                self.reject()
+
     def test_docker_inspection_cap_sys_admin_spelling_qualifies(self):
         for item in self.evidence.report["instances"].values():
             item["inspection"]["HostConfig"]["CapAdd"] = ["CAP_SYS_ADMIN"]
@@ -576,6 +588,7 @@ class SupervisorLifecycleTest(unittest.TestCase):
         owner.output, owner.attempt, owner.volume = output, ATTEMPT, "fsi-" + ATTEMPT
         owner.args = SimpleNamespace(image_id=IMAGE, platform="linux/arm64")
         owner.report = evidence.report
+        owner.bundle = owner.report["bundle"]
         owner.containers = {"a": "4" * 64}
         owner.faults = {"a": "write_eio"}
         owner.control = Mock()
@@ -597,6 +610,37 @@ class SupervisorLifecycleTest(unittest.TestCase):
 
         owner.docker = Mock(run=Mock(side_effect=command), cleanup_deadline=None)
         return owner
+
+    def test_preflight_accepts_config_and_index_forms_bound_to_helper_build_digest(self):
+        alternate = "sha256:" + "8" * 64
+        for kind, index in (("config-pin", alternate), ("index-pin", IMAGE)):
+            with self.subTest(kind=kind):
+                owner = self.supervisor(self.output / kind)
+                reference = "flink@" + index
+                owner.bundle.update(imageId=IMAGE, imageDigest=reference)
+                owner.report["image"].update(Id=alternate, RepoDigests=[reference])
+                if kind == "index-pin":
+                    for instance in owner.report["instances"].values():
+                        instance["inspection"]["Image"] = alternate
+                        instance["inspection"]["Config"]["Image"] = IMAGE
+                        instance["imageInspection"] = dict(owner.report["image"], queriedImageId=alternate)
+                result = owner.execute()
+                self.assertEqual("pass", result["status"], result.get("error"))
+                owner.run_cases.assert_called_once()
+                self.assertIn(("image", "inspect", IMAGE), [call.args for call in owner.docker.run.call_args_list])
+
+    def test_preflight_rejects_an_unbound_image_or_wrong_platform_before_setup(self):
+        index = "sha256:" + "8" * 64
+        other = "sha256:" + "7" * 64
+        for field, value in (("Id", other), ("RepoDigests", ["different@" + index]), ("Architecture", "amd64")):
+            with self.subTest(field=field):
+                owner = self.supervisor(self.output / field)
+                owner.bundle.update(imageId=IMAGE, imageDigest="flink@" + index)
+                owner.report["image"].update(Id=index, RepoDigests=["flink@" + index])
+                owner.report["image"][field] = value
+                self.assertEqual("failed", owner.execute()["status"])
+                owner.run_cases.assert_not_called()
+                self.assertFalse(any(call.args[:2] == ("volume", "create") for call in owner.docker.run.call_args_list))
 
     def test_interruption_and_deadline_preserve_aborted_status_even_with_complete_successful_io_evidence(self):
         for index, failure in enumerate((InterruptedError("cancelled"), KeyboardInterrupt(), TimeoutError("deadline"))):
@@ -664,6 +708,93 @@ class SupervisorLifecycleTest(unittest.TestCase):
         self.assertTrue(all("Refusing unrelated" in row["error"] for row in owner.report["cleanup"]))
         self.assertFalse(any(row.get("removed") for row in owner.report["cleanup"]))
         self.assertIsNotNone(owner.docker.cleanup_deadline)
+
+    def test_failed_daemon_stop_still_removes_verified_container_and_its_volume(self):
+        owner = probe.Probe.__new__(probe.Probe)
+        cid = "4" * 64
+        config = "sha256:" + "9" * 64
+        owner.output, owner.attempt, owner.volume = self.output, ATTEMPT, "fsi-" + ATTEMPT
+        owner.args = SimpleNamespace(image_id=IMAGE, platform="linux/arm64")
+        owner.names, owner.containers = {"a": "fixture-a"}, {"a": cid}
+        metadata = {"Id": cid, "Image": config, "Config": {"Image": IMAGE, "Labels": {probe.LABEL: ATTEMPT}}}
+        proof = {"Id": config, "Os": "linux", "Architecture": "arm64", "RepoDigests": ["flink@" + IMAGE],
+                 "queriedImageId": config}
+        owner.instances = {"a": {"daemonPid": 20, "containerId": cid, "inspection": metadata, "imageInspection": proof}}
+        owner.sessions = []
+        owner.report = {"cleanup": []}
+        owner.control = Mock(side_effect=ValueError("STOP response unavailable"))
+        commands = []
+
+        def docker(*args, **kwargs):
+            commands.append(args)
+            if args[0] == "inspect":
+                return 0, json.dumps([metadata]).encode(), b""
+            if args[:2] == ("image", "inspect"):
+                raise RuntimeError("Image inspection is no longer available")
+            if args[0] == "exec":
+                return 1, b"", b"container stopped"
+            if args[:2] == ("volume", "inspect"):
+                return 0, json.dumps([{"Labels": {probe.LABEL: ATTEMPT}}]).encode(), b""
+            return 0, b"", b""
+
+        owner.docker = Mock(run=Mock(side_effect=docker), cleanup_deadline=None)
+        owner.cleanup()
+        self.assertLess(commands.index(("rm", "-f", cid)), commands.index(("volume", "rm", owner.volume)))
+        self.assertTrue(any("STOP response unavailable" in row.get("error", "") for row in owner.report["cleanup"]))
+        self.assertTrue(any(row.get("containerId") == cid and row["removed"] for row in owner.report["cleanup"]))
+
+    def test_cleanup_uses_verified_setup_identity_or_requires_a_fresh_image_inspection(self):
+        config = "sha256:" + "9" * 64
+        cid = "4" * 64
+        for case in ("bound", "failed-inspection", "lost-create", "changed-image", "changed-container", "changed-label"):
+            with self.subTest(case=case):
+                owner = probe.Probe.__new__(probe.Probe)
+                owner.output = self.output / case
+                owner.output.mkdir()
+                owner.attempt, owner.volume = ATTEMPT, "fsi-" + ATTEMPT
+                owner.args = SimpleNamespace(image_id=IMAGE, platform="linux/arm64")
+                owner.names, owner.containers, owner.instances, owner.sessions = {}, {}, {}, []
+                owner.report = {"cleanup": []}
+                owner.capture_before_removal = Mock()
+                metadata = {"Id": cid, "Image": config, "Config": {"Image": IMAGE, "Labels": {probe.LABEL: ATTEMPT}}}
+                removed, inspections = [], []
+
+                def docker(*args, cleanup=False, **kwargs):
+                    if args[0] == "create":
+                        if case == "lost-create":
+                            raise RuntimeError("create reply lost")
+                        return 0, cid.encode(), b""
+                    if args[0] == "inspect":
+                        return 0, json.dumps([metadata]).encode(), b""
+                    if args[:2] == ("image", "inspect"):
+                        inspections.append(cleanup)
+                        digests = [] if cleanup or case == "failed-inspection" else ["flink@" + IMAGE]
+                        return 0, json.dumps([{"Id": config, "Os": "linux", "Architecture": "arm64",
+                                              "RepoDigests": digests}]).encode(), b""
+                    if args[0] == "start":
+                        raise RuntimeError("start failed")
+                    if args[:2] == ("volume", "inspect"):
+                        return 1, b"", b"no volume"
+                    if args[:2] == ("rm", "-f"):
+                        removed.append(args[2])
+                        return 0, b"", b""
+                    raise AssertionError(args)
+
+                owner.docker = Mock(run=Mock(side_effect=docker), cleanup_deadline=None)
+                with self.assertRaises((ValueError, RuntimeError)):
+                    owner.setup("a")
+                if case in ("lost-create", "failed-inspection"):
+                    self.assertNotIn("a", owner.instances)
+                    self.assertFalse(any(call.args[0] == "start" for call in owner.docker.run.call_args_list))
+                if case == "changed-image":
+                    metadata["Image"] = IMAGE
+                elif case == "changed-container":
+                    metadata["Id"] = "5" * 64
+                elif case == "changed-label":
+                    metadata["Config"]["Labels"][probe.LABEL] = "foreign"
+                owner.cleanup()
+                self.assertEqual([cid] if case == "bound" else [], removed)
+                self.assertEqual(case in ("failed-inspection", "lost-create"), True in inspections)
 
     def test_operation_and_cleanup_budgets_stop_before_starting_another_process(self):
         docker = probe.Docker(self.output, "unix:///tmp/fixture-docker.sock", ATTEMPT)

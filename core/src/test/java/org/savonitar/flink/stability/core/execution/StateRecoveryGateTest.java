@@ -23,6 +23,7 @@ import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -135,6 +136,34 @@ class StateRecoveryGateTest {
     }
 
     @Test
+    void timeoutDuringLogCaptureDiscardsPendingReadinessReferences() throws Exception {
+        var captures = captures();
+        var gate = gate((bootstrap, topic, timeout, records, bytes) -> snapshot(List.of(row(0), row(1))),
+                new AtomicLong(), new ArrayList<>(), 0, captures, StateRecoveryGate.TIMEOUT);
+
+        var failure = assertThrows(IOException.class, () -> gate.awaitReady(HANDLE, "taskmanager-1"));
+        assertEquals("State recovery readiness deadline expired", failure.getMessage());
+        assertTrue(gate.attempts().isEmpty());
+        assertEquals(2, captures.calls.size());
+        captures.calls.forEach(captures::assertDiscarded);
+        captures.assertClosed();
+    }
+
+    @Test
+    void failedCaptureCommitCannotPublishAReadyCandidate() throws Exception {
+        Path directory = temporary.toRealPath().resolve("raw");
+        var captures = new RecordingRawEvidenceCaptures(directory);
+        Files.createFile(directory.resolve("000001.json"));
+        var gate = gate((bootstrap, topic, timeout, records, bytes) -> snapshot(List.of(row(0), row(1))),
+                new AtomicLong(), new ArrayList<>(), 0, captures);
+
+        assertThrows(java.nio.file.FileAlreadyExistsException.class, () -> gate.awaitReady(HANDLE, "taskmanager-1"));
+        assertTrue(gate.attempts().isEmpty());
+        assertFalse(captures.store.utilisation().complete());
+        captures.assertClosed();
+    }
+
+    @Test
     void missingProgressIsRetainedAsUnreadyAndNoRuntimeMutationIsPossible() throws Exception {
         var clock = new AtomicLong();
         var calls = new ArrayList<String>();
@@ -175,6 +204,11 @@ class StateRecoveryGateTest {
 
     private StateRecoveryGate gate(KafkaStateSnapshotReader reader, AtomicLong clock, List<String> calls,
                                    int inFlightPolls, RecordingRawEvidenceCaptures captures) throws Exception {
+        return gate(reader, clock, calls, inFlightPolls, captures, Duration.ZERO);
+    }
+
+    private StateRecoveryGate gate(KafkaStateSnapshotReader reader, AtomicLong clock, List<String> calls,
+                                   int inFlightPolls, RecordingRawEvidenceCaptures captures, Duration logReadTime) throws Exception {
         var remainingInFlight = new AtomicInteger(inFlightPolls);
         Path log = temporary.resolve("process.log");
         Files.writeString(log, marker("START", -1, "buildMode=correct")
@@ -189,7 +223,10 @@ class StateRecoveryGateTest {
                     return switch (method.getName()) {
                         case "taskManagerIdentity" -> Optional.of(new TaskManagerControl.Identity("taskmanager-1", "runtime-1", "resource-1"));
                         case "flinkProvisioningEvidence" -> List.of(component);
-                        case "flinkComponentLogs" -> List.of(new FlinkComponentLog(PROCESS, log, false, Optional.empty()));
+                        case "flinkComponentLogs" -> {
+                            clock.addAndGet(logReadTime.toNanos());
+                            yield List.of(new FlinkComponentLog(PROCESS, log, false, Optional.empty()));
+                        }
                         default -> throw new AssertionError("Gate must never call runtime mutation: " + method.getName());
                     };
                 });

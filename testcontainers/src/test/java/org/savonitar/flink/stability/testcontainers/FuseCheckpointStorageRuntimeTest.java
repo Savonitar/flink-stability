@@ -6,7 +6,10 @@ import org.savonitar.flink.stability.runtime.api.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 
 class FuseCheckpointStorageRuntimeTest {
@@ -170,10 +173,34 @@ class FuseCheckpointStorageRuntimeTest {
             assertThrows(IllegalStateException.class, () -> FuseCheckpointStorageRuntime.verifiedMountLine(changed));
     }
 
-    @Test void supervisorRejectsAnythingExceptGeneratedEvidencePath() {
-        assertTrue(FuseCheckpointStorageRuntime.supervisor("/flink/evidence/flink-instance-abc.log").startsWith("exec tail "));
-        for (String path : new String[]{"/flink/checkpoints/output", "/flink/evidence/../raw", "/flink/evidence/a;id", "/flink/evidence/a'"})
-            assertThrows(IllegalArgumentException.class, () -> FuseCheckpointStorageRuntime.supervisor(path));
+    @Test void storageEntrypointWaitsForMountAndExitsWithTheForegroundProcess() throws Exception {
+        Path ready = temporary.resolve("mount-ready");
+        var command = new ArrayList<>(FuseCheckpointStorageRuntime.FLINK_ENTRYPOINT);
+        command.addAll(List.of(ready.toString(), "/bin/sh", "-c", "echo $$; exit 42"));
+        Process process = new ProcessBuilder(command).start();
+        try {
+            assertFalse(process.waitFor(250, TimeUnit.MILLISECONDS), "Flink must wait for verified FUSE storage");
+            Files.createFile(ready);
+            assertTrue(process.waitFor(5, TimeUnit.SECONDS), "Unexpected Flink exit must terminate the container");
+            assertEquals(42, process.exitValue());
+            assertEquals(Long.toString(process.pid()), process.inputReader().readLine(),
+                    "The foreground launcher must replace the waiting entrypoint");
+        } finally {
+            process.destroyForcibly();
+        }
+    }
+
+    @Test void startingDaemonCanBecomeHealthyButBrokenInitialStatesAbortLaunch() {
+        var starting = new StorageFaultControl.Status(StorageFaultControl.State.STARTING, null, 0, 1, 0, 0, true, false);
+        assertFalse(FuseCheckpointStorageRuntime.readyToLaunch(starting));
+        var healthy = new StorageFaultControl.Status(StorageFaultControl.State.HEALTHY, null, 0, 2, 0, 0, true, false);
+        assertTrue(FuseCheckpointStorageRuntime.readyToLaunch(healthy));
+        for (var invalid : List.of(
+                new StorageFaultControl.Status(StorageFaultControl.State.STARTING, null, 0, 1, 0, 0, false, false),
+                new StorageFaultControl.Status(StorageFaultControl.State.HEALTHY, null, 0, 2, 0, 0, true, true),
+                new StorageFaultControl.Status(StorageFaultControl.State.FATAL, null, 0, 2, 0, 0, true, false),
+                new StorageFaultControl.Status(StorageFaultControl.State.ARMED, "fault", 1, 2, 0, 0, true, false)))
+            assertThrows(IllegalStateException.class, () -> FuseCheckpointStorageRuntime.readyToLaunch(invalid));
     }
 
     private static java.util.List<StorageFaultControl.Operation> parse(String json, boolean quiescent) {

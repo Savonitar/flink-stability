@@ -47,29 +47,46 @@ class CheckerFailureOutputTest(unittest.TestCase):
 
 
 class JvmMarkerLineBoundaryTest(unittest.TestCase):
-    def test_lf_crlf_and_cr_all_keep_the_same_physical_marker_coordinates(self):
-        markers = state_fixture.fixture()[0]["evidence"]["stateRecovery"]["trace"]["markers"]
-        for newline in (b"\n", b"\r\n", b"\r"):
+    def test_lf_and_crlf_keep_the_same_physical_marker_coordinates(self):
+        evidence = state_fixture.fixture()[0]["evidence"]
+        markers = evidence["stateRecovery"]["trace"]["markers"]
+        for newline in (b"\n", b"\r\n"):
             with self.subTest(newline=newline), tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary).resolve()
                 state_fixture.write_marker_logs(directory, markers)
                 path = directory / "logs/flink-stability-output-taskmanager-1-1.log"
                 path.write_bytes(path.read_bytes().replace(b"\n", newline))
-                self.assertEqual(1, len(state.verify_marker_logs(directory, markers)))
+                self.assertEqual(1, len(state.verify_marker_logs(directory, evidence)))
+
+    def test_fenced_log_requires_final_lf_even_after_all_markers(self):
+        evidence = state_fixture.fixture()[0]["evidence"]
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary).resolve()
+            state_fixture.write_marker_logs(directory, evidence["stateRecovery"]["trace"]["markers"])
+            path = directory / "logs/flink-stability-output-taskmanager-1-1.log"
+            complete = path.read_bytes()
+            for tail in (b"", b"\r", b"\npartial output"):
+                with self.subTest(tail=tail):
+                    path.write_bytes(complete[:-1] + tail)
+                    with self.assertRaisesRegex(ValueError, "Incomplete final TaskManager output line"):
+                        state.verify_marker_logs(directory, evidence)
 
     def test_unicode_and_control_separators_cannot_forge_an_extra_jvm_line(self):
-        marker = state_fixture.fixture()[0]["evidence"]["stateRecovery"]["trace"]["markers"][0]
-        for separator in ("\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+        evidence = state_fixture.fixture()[0]["evidence"]
+        marker = evidence["stateRecovery"]["trace"]["markers"][0]
+        for separator in ("\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
             with self.subTest(separator=repr(separator)), tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary).resolve()
                 state_fixture.write_marker_logs(directory, [marker])
                 path = directory / "logs/flink-stability-output-taskmanager-1-1.log"
                 path.write_bytes(("prefix" + separator).encode() + path.read_bytes())
-                self.assertEqual(1, len(state.verify_marker_logs(directory, [marker])))
+                evidence["stateRecovery"]["trace"]["markers"] = [marker]
+                self.assertEqual(1, len(state.verify_marker_logs(directory, evidence)))
                 forged = deepcopy(marker)
                 forged["lineNumber"] = 2
-                with self.assertRaisesRegex(ValueError, "Marker line is missing"):
-                    state.verify_marker_logs(directory, [forged])
+                evidence["stateRecovery"]["trace"]["markers"] = [forged]
+                with self.assertRaisesRegex(ValueError, "Unreported or contradictory raw marker"):
+                    state.verify_marker_logs(directory, evidence)
 
 
 if __name__ == "__main__":

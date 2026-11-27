@@ -39,6 +39,54 @@ def hash_value(value):
     return value
 
 
+def image_digests(values):
+    require(isinstance(values, list) and len(values) <= 128
+            and all(isinstance(value, str) and len(value) <= 2048
+                    and re.fullmatch(r"[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}", value)
+                    for value in values) and len(set(values)) == len(values), "Invalid image RepoDigests")
+    return {value.rsplit("@", 1)[1] for value in values}
+
+
+def verify_helper_build_image(build, pin, container_id):
+    inspected = build["imageId"]
+    require(all(isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value)
+                for value in (pin, inspected, container_id)), "Invalid helper image identity")
+    if pin == inspected == container_id and "imageInspection" not in build and "containerImageIdentities" not in build:
+        return  # Historical builds recorded one immutable image ID.
+    require(isinstance(build.get("imageInspection"), dict) and isinstance(build.get("containerImageIdentities"), list),
+            "Incomplete helper image inspection evidence")
+    inspection = build["imageInspection"]
+    digests = image_digests(inspection["RepoDigests"])
+    require(inspection["Id"] == inspected and inspection["Os"] == "linux" and inspection["Architecture"] == "arm64"
+            and build["imageDigest"] in inspection["RepoDigests"]
+            and (inspected == container_id or inspected in digests)
+            and (pin == inspected or pin in digests), "Helper image pin differs from build inspection")
+    containers = build["containerImageIdentities"]
+    require(containers and all(row["containerImageId"] == container_id and row["inspectedImageId"] == inspected
+                    and image_digests(row["repoDigests"]) == digests for row in containers),
+            "Helper build container image differs from the frozen runtime")
+
+
+def verify_storage_image(verification, component, pin):
+    actual = verification["imageId"]
+    require(actual == component["imageId"], "Storage and Flink container image IDs differ")
+    proof = verification.get("imageIdentityEvidence")
+    runtime = component.get("imageIdentityEvidence")
+    if actual == pin and proof is None and runtime is None:
+        return  # Legacy receipts recorded the container image ID directly.
+    require(isinstance(proof, dict) and isinstance(runtime, dict)
+            and {key: value for key, value in proof.items() if value is not None}
+                == {key: value for key, value in runtime.items() if value is not None},
+            "Storage and Flink image inspection evidence differs")
+    digests = image_digests(proof["repoDigests"])
+    require(proof["containerImageId"] == actual and proof["declaredImageId"] == pin
+            and (proof["inspectedImageId"] == actual or proof["inspectedImageId"] in digests)
+            and (proof.get("declaredImageDigest") is None or proof["declaredImageDigest"] in digests)
+            and ((actual == pin and proof["imageIdMatchForm"] == "CONTAINER_IMAGE_ID")
+                 or (actual != pin and pin in digests and proof["imageIdMatchForm"] == "REPO_DIGEST")),
+            "Storage image pin differs from observed container ID or RepoDigests")
+
+
 def unique(pairs):
     result = {}
     for key, value in pairs:
@@ -380,7 +428,9 @@ def audit_storage(result, cell, manifest, retained):
     identities = {item["instance"]["instanceId"]: item["instance"] for item in instances}
     require(len(identities) == len(instances), "Duplicate storage instance identity")
     runtime = evidence["flinkRuntime"]
-    require({item["runtimeId"] for item in identities.values()} == {item["runtimeId"] for item in runtime["components"]}, "Storage and Flink process identities differ")
+    components = {component["runtimeId"]: component for component in runtime["components"]}
+    require(len(components) == len(runtime["components"]) and set(components) == {item["runtimeId"] for item in identities.values()},
+            "Storage and Flink process identities differ")
     require({item["runtimeId"] for item in identities.values()} <= stopped_ids(evidence), "Storage process lacks physical stopped evidence")
     expected_config = {"execution.checkpointing.data-inline-threshold": "0 bytes",
                        "execution.checkpointing.max-concurrent-checkpoints": "1",
@@ -415,13 +465,13 @@ def audit_storage(result, cell, manifest, retained):
             references += 1
             verification = item["verification"]
             helper = manifest["helperBundle"]
+            verify_storage_image(verification, components[identity["runtimeId"]], helper["imageId"])
             require(verification["complete"] is True and verification["diagnostics"] == []
                     and verification["uid"] == verification["gid"] == [9999] * 4
                     and verification["capabilities"] == "0000000000000000"
                     and integer(verification["jvmPid"], 1)
                     and verification["rawReadDenied"] is True and verification["rawWriteDenied"] is True
                     and " /flink/checkpoints " in verification["mountInfo"] and " - fuse " in verification["mountInfo"]
-                    and verification["imageId"] == helper["imageId"]
                     and verification["helperSha256"] == helper["files"]["checkpoint-fuse"]
                     and verification["probeSha256"] == helper["files"]["probe.jar"], "FUSE mount, isolation or helper identity is unproven")
     for item, rows in hydrate:

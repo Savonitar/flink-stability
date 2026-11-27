@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import sys
 import tempfile
 import unittest
@@ -83,6 +84,46 @@ class DocLinksTest(unittest.TestCase):
         self.put("docs/a.md", "[link](gone.txt)")
         self.tracked.add("docs/gone.txt")
         self.assertIn("missing", self.check()[1][0])
+
+    def test_archived_evidence_urls_are_checked_in_a_shallow_checkout(self):
+        repo = "https://github.com/Savonitar/flink-stability"
+        commit = "a" * 40
+        tag = "checkpoint-storage-review-archive-20261030"
+        asset = "checkpoint-storage-review-evidence-20261030.tar.gz"
+        archive_api = "https://api.github.com/repos/Savonitar/flink-stability/releases/assets/711325010"
+        download = f"{repo}/releases/download/{tag}/{asset}"
+        member = "docs/evidence/example/receipt.json"
+        manifest = {"archive": {
+            "releaseTag": tag, "asset": asset, "url": download, "assetApiUrl": archive_api,
+            "historicalPublicationCommit": commit, "releaseTagCommit": commit,
+            "earlierIndexMembers": [], "archiveOnlyMembers": [member], "inventory": {"sourceFiles": 1}
+        }, "entries": []}
+        self.put(CHECK.MANIFEST, json.dumps(manifest))
+        valid = (f"{repo}/blob/{commit}/{member}", f"{repo}/tree/{commit}/docs/evidence",
+                 download, archive_api)
+        for url in valid:
+            with self.subTest(url=url):
+                self.put("docs/a.md", f"[receipt]({url})")
+                self.assertEqual((1, []), self.check())
+        bad = {f"{repo}/blob/{tag}/{member}": "published commit",
+               f"{repo}/blob/{'b' * 40}/{member}": "published commit",
+               f"{repo}/blob/{commit}/other/missing.json": "file is absent",
+               f"{repo}/tree/{commit}/{member}": "directory is absent",
+               f"{repo}/blob/{commit}/docs/evidence": "file is absent",
+               download + ".typo": "release download differs",
+               archive_api + "0": "release asset URL differs"}
+        for url, message in bad.items():
+            with self.subTest(url=url):
+                self.put("docs/a.md", f"[receipt]({url})")
+                count, errors = self.check()
+                self.assertEqual(1, count)
+                self.assertEqual(1, len(errors))
+                self.assertIn(message, errors[0])
+
+        self.put("docs/a.md", f"[receipt]({valid[0]})")
+        manifest["archive"]["historicalPublicationCommit"] = "c" * 40
+        self.put(CHECK.MANIFEST, json.dumps(manifest))
+        self.assertTrue(any("publication commit differs" in e for e in self.check()[1]))
 
 
 if __name__ == "__main__":

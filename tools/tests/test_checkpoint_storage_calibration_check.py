@@ -251,6 +251,35 @@ class NativeStorageAuditTest(unittest.TestCase):
                     self.assertEqual(report["nativeEioOperations"], 1)
                     self.assertEqual(report["stages"], list(audit.STAGES))
 
+    def test_storage_image_index_pin_is_bound_to_the_same_runtime_container(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp).resolve()
+            result, unused, cell, manifest = fixture(directory, execution="healthy")
+            index = "sha256:" + "9" * 64
+            config = manifest["runtimeIdentity"]["flinkImageId"]
+            manifest["helperBundle"]["imageId"] = index
+            proof = {"containerImageId": config, "inspectedImageId": index, "repoDigests": ["flink@" + index],
+                     "declaredImageId": index, "imageIdMatchForm": "REPO_DIGEST", "storageDriver": "overlayfs"}
+            evidence = result["evidence"]
+            for component in evidence["flinkRuntime"]["components"]:
+                component["imageIdentityEvidence"] = deepcopy(proof)
+            for instance in evidence["checkpointStorage"]["instances"]:
+                instance["verification"]["imageIdentityEvidence"] = dict(proof, declaredImageDigest=None, driverType=None)
+            retained = audit.RetainedEvidence(directory)
+            self.assertTrue(audit.audit_storage(result, cell, manifest, retained)["complete"])
+            for field, wrong in (("containerImageId", index), ("repoDigests", ["flink@" + config]),
+                                 ("imageIdMatchForm", "CONTAINER_IMAGE_ID")):
+                with self.subTest(field=field):
+                    changed = deepcopy(result)
+                    # Matching forged storage and runtime rows must still fail the image contract.
+                    changed["evidence"]["checkpointStorage"]["instances"][0]["verification"]["imageIdentityEvidence"][field] = wrong
+                    changed["evidence"]["flinkRuntime"]["components"][0]["imageIdentityEvidence"][field] = wrong
+                    with self.assertRaisesRegex(ValueError, "image pin differs"):
+                        audit.audit_storage(changed, cell, manifest, retained)
+            del evidence["checkpointStorage"]["instances"][0]["verification"]["imageIdentityEvidence"]
+            with self.assertRaisesRegex(ValueError, "inspection evidence differs"):
+                audit.audit_storage(result, cell, manifest, retained)
+
     def test_idless_startup_failure_is_retained_through_the_full_atomic_sequence(self):
         def change(result):
             fault = result["evidence"]["checkpointStorageFaults"][0]

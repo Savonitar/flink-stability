@@ -9,6 +9,7 @@ import org.savonitar.flink.stability.runtime.api.FlinkComponentRole;
 import org.savonitar.flink.stability.runtime.api.FlinkHaControl;
 import org.savonitar.flink.stability.runtime.api.FlinkConnectorBundleInstallation;
 import org.savonitar.flink.stability.runtime.api.FlinkRuntimeTarget;
+import org.savonitar.flink.stability.runtime.api.FuseCheckpointStorage;
 import org.savonitar.flink.stability.runtime.api.ImageConnectorArtifact;
 import org.savonitar.flink.stability.runtime.api.ImageIdentityEvidence;
 import org.savonitar.flink.stability.runtime.api.ProvisionedConnectorArtifact;
@@ -177,7 +178,8 @@ final class VerifiedFlinkContainer extends GenericContainer<VerifiedFlinkContain
         // Testcontainers 1.21.4 invokes this hook after its configured archive copies and before
         // Docker's startContainer command. A mismatch therefore prevents the Flink entrypoint.
         var imageDeadline = ContainerOperationDeadline.start("Flink image identity", Duration.ofSeconds(30), System::nanoTime);
-        verifyImageIdentity(containerId, id -> ImageIdentityVerifier.capture(getDockerClient(), id, imageDeadline));
+        verifyImageIdentity(containerId, id -> ImageIdentityVerifier.capture(getDockerClient(), id, imageDeadline,
+                runtimeTarget.checkpointStorage().map(FuseCheckpointStorage::platform)));
         verifyRuntimeJarBeforeStart(containerId, this::readJarSha256);
         verifyCopiedBundle(runtimeTarget.connectorBundle());
         verifyImageConnectorsBeforeStart(containerId);

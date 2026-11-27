@@ -38,8 +38,11 @@ import org.savonitar.flink.stability.core.execution.kafka.KafkaInputManifest;
 import org.savonitar.flink.stability.core.validation.kafka.KafkaSnapshotException;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URISyntaxException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -630,14 +633,15 @@ class ExecutablePhaseExecutorTest {
         assertEquals("taskmanager-1-container-2", evidence.taskManagerRestarts().getFirst().replacementIdentity().orElseThrow().runtimeId());
     }
 
-    @Test void skippedKeyedKillInsideArmedFaultPreservesHealingAndStopsRestartsAndLaterPhases() throws Exception {
+    @Test void skippedKeyedKillImmediatelyHealsTheProtocolRuleAndPreservesPartialEvidence() throws Exception {
         var plan = plan(document -> {
             var job = (ObjectNode) document.at("/workload/jobs/0");
             job.putObject("behavior").put("type", "keyed-prefix-v1").put("key_count", 2);
             ((ObjectNode) job.path("checkpointing")).putObject("storage").put("type", "filesystem");
             ((ObjectNode) document.at("/terminal_validations/0")).put("type", "kafka.state-prefix").put("job", "eos-job");
             addProtocolFault(document);
-            ((ObjectNode) document.at("/phases/0/steps/0/network_fault")).putObject("restart").put("component", "taskmanager");
+            ((ObjectNode) document.at("/phases/0/steps/0/network_fault")).put("occurrences", 2)
+                    .putObject("restart").put("component", "taskmanager");
             ((ArrayNode) document.at("/phases/0/steps")).addObject().putObject("wait").put("duration", "1ms");
             ((ArrayNode) document.path("phases")).addObject().put("name", "next-phase").putArray("steps")
                     .addObject().putObject("wait").put("duration", "1ms");
@@ -645,11 +649,38 @@ class ExecutablePhaseExecutorTest {
         var events = new ArrayList<String>();
         var flink = new FakeFlink(events);
         var runtime = new FakeTaskManagers(events);
-        var evidence = new ExecutablePhaseExecutor(flink, runtime, armedNetworkFaults(events),
+        var rule = Files.createDirectory(temporaryDirectory.resolve("rules")).resolve("phases-0-steps-0.json");
+        var journal = Files.createDirectory(temporaryDirectory.resolve("events")).resolve("phases-0-steps-0.jsonl");
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var proxy = new ProxyFaultInjector(new KafkaProxyEndpoint("kafka-proxy", "kafka-proxy:9092",
+                "test/proxy", temporaryDirectory), clock::get, pause -> {
+            clock.addAndGet(pause.toNanos());
+            try {
+                if (Files.notExists(journal)) {
+                    assertTrue(Files.exists(rule));
+                    Files.writeString(journal, """
+                            {"event":"armed","timeMillis":1}
+                            {"event":"request-dropped","claim":1,"occurrence":1,"timeMillis":2,"beforeDeadline":true,"api":"end-txn","transactionalId":"eos-0","producerId":7,"producerEpoch":1,"committed":true}
+                            """);
+                    events.add("armed");
+                } else {
+                    assertFalse(Files.exists(rule), "A skipped kill must remove the rule before the next trigger poll");
+                    Files.writeString(journal, "{\"event\":\"healed\",\"timeMillis\":3}\n", StandardOpenOption.APPEND);
+                    events.add("healed");
+                }
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        });
+        var evidence = new ExecutablePhaseExecutor(flink, runtime, proxy,
                 duration -> events.add("wait")).withStateRecoveryGate(unavailablePrefixGate(flink, runtime)).execute(plan, JOB);
 
         assertEquals(List.of("armed", "healed"), events);
         assertEquals(1, evidence.networkFaults().size());
+        var observed = evidence.networkFaults().getFirst();
+        assertEquals(1, observed.dropped().size());
+        assertFalse(observed.triggered());
+        assertEquals(3L, observed.healedAtMillis());
         assertEquals(List.of(PhaseExecutionEvidence.StepKind.KILL_TASKMANAGER, PhaseExecutionEvidence.StepKind.NETWORK_FAULT),
                 evidence.steps().stream().map(PhaseExecutionEvidence.StepEvidence::kind).toList());
         assertEquals(List.of(PhaseExecutionEvidence.StepStatus.SKIPPED, PhaseExecutionEvidence.StepStatus.UNCONFIRMED),

@@ -272,28 +272,17 @@ def check_mutant_state(state, proof, keys, total):
                 "State sample differs from the proven reset mutant's per-key suffix arithmetic")
 
 
-def verify_marker_logs(directory, markers):
-    """Bind typed receipts back to the retained physical process output, including exact line numbers."""
-    logs, receipts = {}, {}
-    for marker in markers:
-        process = marker["process"]["process"]
-        require(isinstance(process, str) and re.fullmatch(r"taskmanager-[0-9]+#[0-9]+", process), "Invalid marker process")
-        name = "flink-stability-output-" + process.replace("#", "-") + ".log"
-        if name not in logs:
-            data = read(directory / "logs" / name, directory)
-            # Match BufferedReader.readLine: Unicode separators and control bytes are not line endings.
-            logs[name] = re.split(r"\r\n|\r|\n", data.decode("utf-8"))
-            if logs[name] and logs[name][-1] == "":
-                logs[name].pop()
-            receipts[name] = digest(data)
-        line_number = marker["lineNumber"]
-        require(integer(line_number, 1) and line_number <= len(logs[name]), "Marker line is missing from raw output")
-        line = logs[name][line_number - 1]
-        match = re.search(r"STATE_PREFIX_([A-Z_]+)\s+(.+)$", line)
-        require(match is not None and match.group(1) == marker["event"], "Typed marker event differs from raw output")
-        pairs = [token.split("=", 1) for token in match.group(2).split()]
-        require(all(len(pair) == 2 for pair in pairs), "Malformed raw marker fields")
-        actual = unique_object(pairs)
+def verify_marker_logs(directory, evidence):
+    """Match all receipts for the submitted job in each registered TaskManager log."""
+    state = evidence["stateRecovery"]
+    processes = [entry["process"] for entry in evidence["subjectClasses"]["processes"]
+                 if entry["process"].startswith("taskmanager-")]
+    require(processes and len(set(processes)) == len(processes), "Missing or duplicate TaskManager process")
+    expected_by_process = {process: {} for process in processes}
+    for marker in state["trace"]["markers"]:
+        process, number = marker["process"]["process"], marker["lineNumber"]
+        require(process in expected_by_process and integer(number, 1), "Invalid marker process or line")
+        require(number not in expected_by_process[process], "Duplicate typed marker line")
         expected = {"version": "1", "jobId": marker["jobId"], "operatorUid": marker["operatorUid"],
                     "attempt": str(marker["executionAttempt"]), "subtask": str(marker["subtask"]),
                     "checkpoint": str(marker["checkpointId"]), "restoredCheckpoint": str(marker["restoredCheckpointId"])}
@@ -302,7 +291,28 @@ def verify_marker_logs(directory, markers):
                 expected.update({key: str(value) for key, value in marker[field].items()})
         if marker.get("buildMode") is not None:
             expected["buildMode"] = marker["buildMode"]
-        require(actual == expected, "Typed marker fields differ from retained raw output")
+        expected_by_process[process][number] = (marker["event"], expected)
+
+    receipts = {}
+    for process, expected_lines in expected_by_process.items():
+        require(re.fullmatch(r"taskmanager-[0-9]+#[0-9]+", process), "Invalid TaskManager process name")
+        name = "flink-stability-output-" + process.replace("#", "-") + ".log"
+        data = read(directory / "logs" / name, directory)
+        require(not data or data.endswith(b"\n"), "Incomplete final TaskManager output line")
+        for number, line in enumerate(data.decode("utf-8").split("\n"), 1):
+            prefix = line.find("STATE_PREFIX_")
+            if prefix < 0:
+                continue
+            tokens = line[prefix + len("STATE_PREFIX_"):].rstrip().split(" ")
+            pairs = [token.split("=", 1) for token in tokens[1:]]
+            require(pairs and all(len(pair) == 2 and all(pair) for pair in pairs), "Malformed raw marker fields")
+            fields = unique_object(pairs)
+            if "jobId" in fields and fields["jobId"] != state["jobId"]:
+                continue
+            require(expected_lines.pop(number, None) == (tokens[0], fields),
+                    f"Unreported or contradictory raw marker in {name} at line {number}")
+        require(not expected_lines, "Typed marker line is missing from raw output: " + name)
+        receipts[name] = digest(data)
     return receipts
 
 
@@ -545,7 +555,7 @@ def check_matrix(batch):
                         "Missing or reused attempt nonce")
                 nonces.add(nonce)
                 row.update(audit_attempt(raw, code, cell, manifest))
-                row["logSha256"] = verify_marker_logs(directory, raw["evidence"]["stateRecovery"]["trace"]["markers"])
+                row["logSha256"] = verify_marker_logs(directory, raw["evidence"])
                 report["confirmedCounts"][cell["name"]] += 1
             except (ValueError, KeyError, TypeError, IndexError, OSError) as failure:
                 row["confirmed"] = False

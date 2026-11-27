@@ -116,7 +116,7 @@ phases:
 '''
     identity = manifest["runtimeIdentity"]
     substitutions = {"@KAFKA@": identity["kafkaImageReference"], "@KAFKA_ID@": identity["kafkaImageId"],
-                     "@FLINK@": identity["flinkImageReference"], "@FLINK_ID@": identity["flinkImageId"],
+                     "@FLINK@": identity["flinkImageReference"], "@FLINK_ID@": manifest["helperBundle"]["imageId"],
                      "@JAR@": "./" + manifest["artifacts"][cell["mode"]]["path"],
                      "@HELPER@": manifest["helperBundle"]["manifestSha256"], "@HELPER_IMAGE@": manifest["helperBundle"]["imageId"]}
     for token, value in substitutions.items():
@@ -216,8 +216,8 @@ def validate_manifest(batch, *, re_audit=False):
             "Mutation changed source/sink or class bytes")
     helper = manifest["helperBundle"]
     hb = parse(read(batch, helper["path"] + "/build-evidence.json", helper["manifestSha256"]))
+    audit.verify_helper_build_image(hb, helper["imageId"], manifest["runtimeIdentity"]["flinkImageId"])
     require(helper["path"] == "artifacts/helper" and helper["platform"] == hb["platform"] == "linux/arm64"
-            and helper["imageId"] == hb["imageId"] == manifest["runtimeIdentity"]["flinkImageId"]
             and hb["status"] == "built" and hb["files"] == helper["files"]
             and set(helper["files"]) == {"checkpoint-fuse", "checkpoint-fuse-selftest", "probe.jar"}, "Helper bundle identity differs")
     for name, value in helper["files"].items():
@@ -450,7 +450,7 @@ def audit_attempt_contract(result, exit_code, cell, manifest, directory, retaine
     require(audit.integer(rest["errorCount"]) and rest["errorCount"] == len(rest["errors"]), "REST error count is inconsistent")
     generic_cell = dict(cell, execution="uninterrupted" if cell["execution"] == "healthy" else "restart")
     row = state.audit_attempt(result, exit_code, generic_cell, manifest)
-    row["logSha256"] = state.verify_marker_logs(directory, result["evidence"]["stateRecovery"]["trace"]["markers"])
+    row["logSha256"] = state.verify_marker_logs(directory, result["evidence"])
     row.update(subject)
     row["rawEvidenceAudit"] = module("raw_evidence", HERE / "raw_evidence.py").audit(result, retained)
     row["rawEvidence"] = result["evidence"].get("rawEvidence")

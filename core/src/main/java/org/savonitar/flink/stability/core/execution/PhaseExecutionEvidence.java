@@ -65,8 +65,8 @@ public record PhaseExecutionEvidence(
     public boolean storageConfirmed() {
         if (checkpointStorage.isEmpty()) return storageFaults.isEmpty();
         var captured = checkpointStorage.orElseThrow();
-        return CheckpointStorageFault.healthyFinalCapture(captured)
-                && storageFaults.stream().allMatch(fault -> CheckpointStorageFault.finalConfirmed(fault, captured));
+        if (storageFaults.isEmpty()) return CheckpointStorageFault.healthyFinalCapture(captured);
+        return storageFaults.stream().allMatch(fault -> CheckpointStorageFault.finalConfirmed(fault, captured));
     }
 
     public PhaseExecutionEvidence(List<StepEvidence> steps, List<TaskManagerKill> kills, List<NetworkFault> network,

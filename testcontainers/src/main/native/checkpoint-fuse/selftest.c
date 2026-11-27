@@ -298,6 +298,32 @@ static void lost_control_responses(void) {
     }
 }
 
+static void handle_limit_preserves_files(struct cj_jail *jail) {
+    struct cj_handle *held[CJ_MAX_HANDLES], *candidate;
+    int flags = O_CREAT | O_EXCL | O_RDWR;
+    CHECK(cj_open_handle(jail, "/job/saved", flags, 0600, &held[0]) == 0);
+    CHECK(write(held[0]->fd, "state", 5) == 5);
+    for (size_t i = 1; i < CJ_MAX_HANDLES; ++i)
+        CHECK(cj_open_handle(jail, "/", O_RDONLY | O_DIRECTORY, 0, &held[i]) == 0);
+
+    CHECK(cj_open_handle(jail, "/job/new", flags, 0600, &candidate) == -EMFILE);
+    struct stat st;
+    CHECK(cj_lstat(jail, "/job/new", &st) == -ENOENT);
+    CHECK(cj_open_handle(jail, "/job/saved", O_WRONLY | O_TRUNC, 0, &candidate) == -EMFILE);
+    char bytes[5];
+    CHECK(pread(held[0]->fd, bytes, sizeof(bytes), 0) == 5 && !memcmp(bytes, "state", 5));
+
+    CHECK(cj_release_handle(jail, held[CJ_MAX_HANDLES - 1]) == 0);
+    CHECK(cj_open_handle(jail, "/job/saved", flags, 0600, &candidate) == -EEXIST);
+    CHECK(cj_open_handle(jail, "/job/new", flags, 0600, &candidate) == 0);
+    CHECK(cj_release_handle(jail, candidate) == 0);
+    for (size_t i = 0; i < CJ_MAX_HANDLES - 1; ++i)
+        CHECK(cj_release_handle(jail, held[i]) == 0);
+    CHECK(jail->open_handles == 0);
+    CHECK(unlinkat(jail->namespace_fd, "new", 0) == 0);
+    CHECK(unlinkat(jail->namespace_fd, "saved", 0) == 0);
+}
+
 static void jail_checks(void) {
     char backing[PATH_MAX], outside[PATH_MAX], secret_path[PATH_MAX];
     snprintf(backing, sizeof(backing), "%s/backing", temporary);
@@ -307,6 +333,7 @@ static void jail_checks(void) {
     int secret = open(secret_path, O_RDWR | O_CREAT | O_EXCL, 0600); CHECK(secret >= 0); CHECK(write(secret, "private-fixture", 15) == 15);
     struct cj_jail first, second;
     CHECK(cj_init(&first, backing, "job") == 0); CHECK(cj_init(&second, backing, "job") == 0);
+    handle_limit_preserves_files(&first);
     CHECK((fcntl(first.backing_fd, F_GETFL) & O_ACCMODE) == O_RDONLY);
     CHECK(cj_validate(&first, "/") == 0); CHECK(cj_validate(&first, "/job") == 0); CHECK(cj_validate(&first, "/job/chk-1/_metadata") == 0);
     const char *invalid[] = {"/other", "/job-extra/file", "/job/../outside", "/job//file", "/job/./file", "/job/a%2fb", "/job/trailing/", "job/file"};

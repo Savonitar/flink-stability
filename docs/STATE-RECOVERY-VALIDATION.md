@@ -23,8 +23,8 @@ mode and private packaged identity resource.
 
 - Correct workload SHA-256: `4c8ca4211b01d26ba0c49a2060259c117b95016fef798b4a0c187a332edd9711`.
 - Mutant workload SHA-256: `0ad8e5eeec5deb8e732a346dffc54c3675a6cb7c086e5c1bfa23a1389798d54a`.
-- [Sanitized build receipt](https://github.com/Savonitar/flink-stability/blob/checkpoint-storage-review-archive-20261030/docs/evidence/state-recovery-build-20261026-02/build-evidence.json).
-- [Published frozen-batch manifest](https://github.com/Savonitar/flink-stability/blob/checkpoint-storage-review-archive-20261030/docs/evidence/state-recovery-qualification-20261026-01/manifest.json).
+- [Sanitized build receipt](https://github.com/Savonitar/flink-stability/blob/c92aa34ff403fdc17bd75dbdf3afd89984ec7cfc/docs/evidence/state-recovery-build-20261026-02/build-evidence.json).
+- [Published frozen-batch manifest](https://github.com/Savonitar/flink-stability/blob/c92aa34ff403fdc17bd75dbdf3afd89984ec7cfc/docs/evidence/state-recovery-qualification-20261026-01/manifest.json).
 - [Compact final checker report](evidence/state-recovery-qualification-20261026-01/final-report.summary.json).
 
 Pinned Docker image IDs:
@@ -36,7 +36,7 @@ The manifest also records the connector primary hash and full installed closure.
 The original local evidence directories are ignored by Git; raw artifacts and logs
 remain unchanged. The [publication manifest](evidence/checkpoint-storage-publication-manifest.json)
 records original and published SHA-256 values and the [archive](evidence/README.md)
-location. Links to historical build and batch manifest files open the tagged archive members. Published copies cannot rerun the full raw-evidence check.
+location. Links to historical build and batch manifest files open the archive members at the published commit. Published copies cannot rerun the full raw-evidence check.
 The [recipe](../calibration/state-recovery/README.md) documents
 build, freeze, execution and checker commands. This batch used JDK 21 and
 `run.py --docker-api-version 1.44`, setting both Docker client version contexts.

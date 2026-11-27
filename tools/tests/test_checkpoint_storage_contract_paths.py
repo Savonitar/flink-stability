@@ -29,7 +29,7 @@ def put(path, value):
 
 
 class CompleteFrozenMatrix:
-    def __init__(self, root, framework):
+    def __init__(self, root, framework, *, image_index=None):
         fixture = freeze_fixture.FrozenFixture(root)
         for name in fixture.recipe.iterdir():
             name.write_bytes((freeze_fixture.RECIPE / name.name).read_bytes())
@@ -54,7 +54,14 @@ class CompleteFrozenMatrix:
             put(fixture.references[name], result)
         helper_path = fixture.parent / "artifacts/helper/build-evidence.json"
         helper = json.loads(helper_path.read_bytes())
-        helper["imageId"] = fixture.manifest["runtimeIdentity"]["flinkImageId"]
+        config = fixture.manifest["runtimeIdentity"]["flinkImageId"]
+        helper["imageId"] = image_index or config
+        if image_index:
+            digest = "flink@" + image_index
+            helper.update(imageDigest=digest, imageInspection={"Id": image_index, "Os": "linux",
+                          "Architecture": "arm64", "RepoDigests": [digest]},
+                          containerImageIdentities=[{"containerImageId": config, "inspectedImageId": image_index,
+                                                     "repoDigests": [digest]}])
         fixture.manifest["helperBuild"].update(imageId=helper["imageId"], manifestSha256=put(helper_path, helper))
         for path in fixture.references.values():
             result = json.loads(path.read_bytes())
@@ -80,6 +87,33 @@ class ContractEntryPointsTest(unittest.TestCase):
         helper.write_bytes(b"changed generated helper")
         with self.assertRaisesRegex(ValueError, "[Hh]ash"):
             check.validate_manifest(case.batch)
+
+    def test_freeze_and_validate_index_pin_distinct_from_observed_image_id(self):
+        index = "sha256:" + "9" * 64
+        case = CompleteFrozenMatrix(self.framework.root, self.framework, image_index=index)
+        self.assertEqual(case.manifest, check.validate_manifest(case.batch))
+        self.assertNotEqual(case.manifest["runtimeIdentity"]["flinkImageId"], index)
+        for cell in case.manifest["cells"]:
+            scenario = (case.batch / cell["catalog"] / (check.SCENARIO + ".yaml")).read_text()
+            self.assertEqual(2, scenario.count('image_id: "' + index + '"'))
+        helper = json.loads((case.batch / "artifacts/helper/build-evidence.json").read_bytes())
+        helper["containerImageIdentities"][0]["containerImageId"] = index
+        with self.assertRaisesRegex(ValueError, "differs from the frozen runtime"):
+            check.audit.verify_helper_build_image(helper, index, case.manifest["runtimeIdentity"]["flinkImageId"])
+
+    def test_equal_image_ids_only_allow_legacy_fallback_without_inspection_fields(self):
+        pin = "sha256:" + "7" * 64
+        build = {"imageId": pin, "imageDigest": "flink@" + pin}
+        check.audit.verify_helper_build_image(build, pin, pin)
+        inspection = {"Id": pin, "Os": "linux", "Architecture": "arm64", "RepoDigests": [build["imageDigest"]]}
+        containers = [{"containerImageId": pin, "inspectedImageId": pin, "repoDigests": [build["imageDigest"]]}]
+        check.audit.verify_helper_build_image(dict(build, imageInspection=inspection, containerImageIdentities=containers), pin, pin)
+        for partial in ({"imageInspection": inspection}, {"containerImageIdentities": containers}):
+            with self.subTest(field=next(iter(partial))), self.assertRaisesRegex(ValueError, "Incomplete helper image"):
+                check.audit.verify_helper_build_image(dict(build, **partial), pin, pin)
+        with self.assertRaisesRegex(ValueError, "differs from build inspection"):
+            check.audit.verify_helper_build_image(dict(build, imageInspection=dict(inspection, Architecture="amd64"),
+                                                containerImageIdentities=containers), pin, pin)
 
     def execution(self):
         case = CompleteFrozenMatrix(self.framework.root, self.framework)

@@ -39,7 +39,7 @@ LABEL = 'org.savonitar.checkpoint-fuse.build'
 SHA = re.compile(r'[0-9a-f]{64}')
 PACKAGE = re.compile(r'[a-z0-9][a-z0-9+.-]*')
 VERSION = re.compile(r'[A-Za-z0-9:.+~_-]+')
-PACKAGE_URL_ROOT = 'https://ports.ubuntu.com/ubuntu-ports/'
+PACKAGE_URL_ROOT = 'https://snapshot.ubuntu.com/ubuntu/20261030T000000Z/'
 OFFLINE_APT_OPTIONS = ['-o', 'Dir::Etc::sourcelist=/work/empty-apt/sources.list',
                        '-o', 'Dir::Etc::sourceparts=/work/empty-apt/sources.list.d',
                        '-o', 'Dir::State::lists=/work/empty-apt/lists']

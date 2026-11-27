@@ -108,8 +108,12 @@ class CheckpointStorageBuildTest(unittest.TestCase):
 
     def test_lock_requires_exact_public_host_and_normalized_pool_path(self):
         first = self.lock['packages'][0]
-        for url in (first['url'].replace('https:', 'http:'), first['url'].replace('ports.', '%70orts.', 1),
-                    first['url'].replace('ports.', 'other@ports.', 1), first['url'] + '?', first['url'] + '#',
+        snapshot = 'https://snapshot.ubuntu.com/ubuntu/20261030T000000Z/'
+        self.assertTrue(all(p['url'].startswith(snapshot) for p in self.lock['packages']))
+        for url in (first['url'].replace('https:', 'http:'), first['url'].replace('snapshot.', '%73napshot.', 1),
+                    first['url'].replace('snapshot.', 'other@snapshot.', 1), first['url'] + '?', first['url'] + '#',
+                    first['url'].replace(snapshot, 'https://ports.ubuntu.com/ubuntu-ports/'),
+                    first['url'].replace('20261030T000000Z', '20261031T000000Z'),
                     first['url'].replace('/pool/', '/pool%2F'), first['url'].replace('/pool/', '/./pool/'),
                     first['url'].replace('/pool/', '//pool/'), None):
             with self.subTest(url=url):

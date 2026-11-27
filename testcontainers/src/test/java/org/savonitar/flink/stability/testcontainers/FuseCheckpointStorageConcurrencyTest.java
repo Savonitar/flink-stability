@@ -1,14 +1,17 @@
 package org.savonitar.flink.stability.testcontainers;
 
 import com.github.dockerjava.api.DockerClient;
+import com.github.dockerjava.api.command.CreateContainerCmd;
 import com.github.dockerjava.api.command.CreateVolumeCmd;
 import com.github.dockerjava.api.command.ExecCreateCmd;
 import com.github.dockerjava.api.command.ExecCreateCmdResponse;
 import com.github.dockerjava.api.command.InspectContainerCmd;
 import com.github.dockerjava.api.command.RemoveVolumeCmd;
+import com.github.dockerjava.api.model.HostConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.savonitar.flink.stability.runtime.api.*;
+import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.DockerImageName;
 
@@ -19,6 +22,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -32,6 +36,30 @@ class FuseCheckpointStorageConcurrencyTest {
     @TempDir Path temporary;
     private static final Duration SHORT = Duration.ofMillis(100);
     private static final Duration TEST_BOUND = Duration.ofSeconds(3);
+
+    @Test void createsSessionOwnedVolumeAndBindsPlatformAndForegroundCommandBeforeStart() throws Exception {
+        Fixture fixture = new Fixture("storage-configuration", Block.NONE);
+        var mount = fixture.configure();
+        assertTrue(fixture.volumeLabels.entrySet().containsAll(DockerClientFactory.DEFAULT_LABELS.entrySet()));
+        assertEquals(DockerClientFactory.SESSION_ID,
+                fixture.volumeLabels.get(DockerClientFactory.TESTCONTAINERS_SESSION_ID_LABEL));
+        assertEquals(fixture.runtime.storageSnapshot(SHORT).storageId(),
+                fixture.volumeLabels.get("org.savonitar.flink-stability.storage"));
+        Map<String, Object> options = new HashMap<>();
+        var hostConfig = new HostConfig();
+        var cmd = proxy(CreateContainerCmd.class, (self, method, args) -> {
+            if (method.getName().equals("getHostConfig")) return hostConfig;
+            options.put(method.getName(), args[0]);
+            return self;
+        });
+        fixture.container.getCreateContainerCmdModifiers().forEach(modifier -> modifier.modify(cmd));
+        assertEquals("linux/arm64", options.get("withPlatform"));
+        assertEquals("9999:9999", options.get("withUser"));
+        assertEquals(FuseCheckpointStorageRuntime.FLINK_ENTRYPOINT, options.get("withEntrypoint"));
+        assertEquals(List.of(mount.readyFile(), "/bin/bash", FlinkProcessConfiguration.LAUNCHER_PATH, "taskmanager"),
+                options.get("withCmd"));
+        fixture.runtime.close(SHORT);
+    }
 
     @Test void startupTimeoutDoesNotLeaveHelperCopyHoldingTheEvidenceLock() throws Exception {
         Fixture fixture = new Fixture("startup", Block.COPY);
@@ -165,7 +193,7 @@ class FuseCheckpointStorageConcurrencyTest {
         thread.setDaemon(true); thread.start(); return thread;
     }
 
-    private enum Block { COPY, INSPECT, JOURNAL, CREATE, EXEC_CREATE }
+    private enum Block { NONE, COPY, INSPECT, JOURNAL, CREATE, EXEC_CREATE }
 
     private static final class StartingContainer extends GenericContainer<StartingContainer> {
         private final Runnable startup;
@@ -181,6 +209,7 @@ class FuseCheckpointStorageConcurrencyTest {
         final Path evidence;
         final FuseCheckpointStorageRuntime runtime;
         final VerifiedFlinkContainer container;
+        final Map<String, String> volumeLabels = new HashMap<>();
 
         Fixture(String name, Block block) throws Exception {
             Path root = temporary.toRealPath().resolve(name);
@@ -230,6 +259,10 @@ class FuseCheckpointStorageConcurrencyTest {
 
         private <T> T command(Class<T> type, Runnable execute) {
             return proxy(type, (value, method, args) -> {
+                if (type == CreateVolumeCmd.class && method.getName().equals("withLabels")) {
+                    ((Map<?, ?>) args[0]).forEach((name, label) -> volumeLabels.put((String) name, (String) label));
+                    return value;
+                }
                 if (method.getName().equals("exec")) {
                     execute.run();
                     return type == ExecCreateCmd.class ? new ExecCreateCmdResponse() {

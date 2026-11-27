@@ -21,13 +21,20 @@ final class ImageIdentityVerifier {
         }
     }
 
-    static Observation capture(DockerClient docker, String containerId, ContainerOperationDeadline deadline) {
+    static Observation capture(DockerClient docker, String containerId, ContainerOperationDeadline deadline,
+                               Optional<String> expectedPlatform) {
         var container = call(deadline, "inspect stopped container image", () ->
                 docker.inspectContainerCmd(containerId).exec());
         String containerImageId = requireDockerImageId(container.getImageId(), "container image ID");
         // Use the immutable ID observed on this container, never a tag that can move between reads.
         var image = call(deadline, "inspect stopped container image RepoDigests", () ->
                 docker.inspectImageCmd(containerImageId).exec());
+        expectedPlatform.ifPresent(platform -> {
+            String actualPlatform = image.getOs() + "/" + image.getArch();
+            if (!platform.equals(actualPlatform))
+                throw new IllegalStateException("Container image platform mismatch: expected " + platform
+                        + ", actual " + actualPlatform);
+        });
         var info = call(deadline, "inspect Docker image store backend", () -> docker.infoCmd().exec());
         Optional<String> driverType = Optional.empty();
         if (info.getDriverStatuses() != null) {

@@ -98,6 +98,35 @@ class Unsupported(RuntimeError):
     pass
 
 
+def verify_requested_image(image, pin, platform, bundle):
+    inspected = image["Id"]
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", inspected) and image["Os"] + "/" + image["Architecture"] == platform,
+            "Docker image identity/platform differs from requested pin")
+    if inspected != pin:
+        reference = bundle.get("imageDigest")
+        require(image.get("queriedImageId") == pin and bundle.get("imageId") == pin
+                and isinstance(reference, str) and re.fullmatch(r"flink@sha256:[0-9a-f]{64}", reference)
+                and isinstance(image["RepoDigests"], list) and reference in image["RepoDigests"]
+                and reference.split("@")[1] in (inspected, pin), "Docker image differs from the helper build digest")
+
+
+def verify_container_image(container, pin, platform, inspection):
+    actual = container["Image"]
+    if actual == pin:
+        return
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", actual) and container["Config"].get("Image") == pin
+            and isinstance(inspection, dict) and inspection.get("queriedImageId") == actual,
+            "Missing container image identity for the requested pin")
+    digests = inspection.get("RepoDigests")
+    require(isinstance(digests, list) and all(isinstance(value, str)
+            and re.fullmatch(r"[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}", value) for value in digests),
+            "Invalid container image repository digests")
+    ids = {value.rsplit("@", 1)[1] for value in digests}
+    require(pin in ids and (inspection["Id"] == actual or inspection["Id"] in ids)
+            and inspection["Os"] + "/" + inspection["Architecture"] == platform,
+            "Container image inspection differs from the requested pin or platform")
+
+
 def docker_executable(value):
     if value is None:
         return "docker"
@@ -285,7 +314,8 @@ class Probe:
                 "--network", "none", "--user", "0:0", "--cap-drop", "ALL", "--cap-add", "SYS_ADMIN",
                 "--device", "/dev/fuse", "--mount", "type=volume,src=" + self.volume + ",dst=/backing",
                 "--pids-limit", "128", "--memory", "384m", "--stop-timeout", "2", "--init",
-                "--entrypoint", "/bin/sh", self.args.image_id, "-c", "exec sleep 420", check=False)
+                "--platform", self.args.platform, "--entrypoint", "/bin/sh", self.args.image_id,
+                "-c", "exec sleep 420", check=False)
         if code:
             message = err.decode("utf-8", "replace")
             if "/dev/fuse" in message or "operation not permitted" in message.lower():
@@ -294,9 +324,16 @@ class Probe:
         cid = out.decode().strip()
         require(re.fullmatch(r"[0-9a-f]{64}", cid), "Invalid created container identity")
         self.containers[instance] = cid
-        self.docker.run("start", cid)
         metadata = decoded(self.docker.run("inspect", cid)[1])[0]
-        self.instances[instance] = {"containerId": cid, "inspection": metadata}
+        require(metadata["Id"] == cid and metadata["Config"]["Labels"].get(LABEL) == self.attempt
+                and metadata["Config"].get("Image") == self.args.image_id,
+                "Created container ownership differs from request")
+        proof = self.inspect_container_image(metadata)
+        receipt = {"containerId": cid, "inspection": metadata}
+        if proof:
+            receipt["imageInspection"] = proof
+        self.instances[instance] = receipt
+        self.docker.run("start", cid)
         self.docker.run("exec", "--user", "0:0", cid, "/bin/sh", "-c",
             "mkdir -p /work/bundle /work/control /work/java-evidence /view; chmod 700 /backing /work/control; "
             "chmod 700 /view; chmod 777 /work/java-evidence")
@@ -419,28 +456,23 @@ class Probe:
                 item = decoded(out)[0]
                 require(item["Config"]["Labels"].get(LABEL) == self.attempt, "Refusing unrelated container cleanup")
                 cid = item["Id"]
-                require(item["Image"] == self.args.image_id
-                        and (instance not in self.containers or cid == self.containers[instance]),
+                require(instance not in self.containers or cid == self.containers[instance],
                         "Refusing replacement or foreign-image container cleanup")
-                # Quiesce before final capture; a stopped daemon cannot append a missing receipt.
-                daemon_pid = self.instances.get(instance, {}).get("daemonPid")
-                if daemon_pid is not None:
-                    stopped = self.docker.run("exec", cid, "test", "!", "-d", f"/proc/{daemon_pid}", check=False, cleanup=True)[0] == 0
-                    if not stopped:
-                        self.control(instance, instance + ".cleanup-stop", "STOP", cleanup=True)
-                        for unused in range(10):
-                            stopped = self.docker.run("exec", cid, "test", "!", "-d", f"/proc/{daemon_pid}", check=False, cleanup=True)[0] == 0
-                            if stopped: break
-                            time.sleep(0.05)
-                    self.instances[instance]["daemonStoppedBeforeCapture"] = stopped
-                # Capture receipts before removal, including failures and expected daemon death.
-                for remote, local in (("journal.jsonl", "journal.jsonl"), ("daemon.stderr", "daemon.stderr")):
-                    status, data, err = self.docker.run("exec", cid, "cat", "/work/control/" + remote,
-                                                       check=False, cleanup=True)
-                    (self.output / (instance + "-" + local)).write_bytes(data)
-                    if remote == "journal.jsonl":
-                        self.instances.get(instance, {})["journalCaptureExit"] = status
-                        self.instances.get(instance, {})["journalSha256"] = digest(data)
+                verified = self.instances.get(instance)
+                if verified is None:
+                    self.inspect_container_image(item, cleanup=True)
+                else:
+                    require(verified["containerId"] == cid and verified["inspection"]["Image"] == item["Image"],
+                            "Container identity differs from its verified setup inspection")
+                    verify_container_image(item, self.args.image_id, self.args.platform, verified.get("imageInspection"))
+            except Exception as failure:
+                self.report["cleanup"].append({"instance": instance, "error": str(failure)})
+                continue
+            try:
+                self.capture_before_removal(instance, cid)
+            except Exception as failure:
+                self.report["cleanup"].append({"instance": instance, "error": str(failure)})
+            try:
                 self.docker.run("rm", "-f", cid, timeout=10, cleanup=True)
                 self.report["cleanup"].append({"containerId": cid, "instance": instance, "removed": True})
             except Exception as failure:
@@ -454,6 +486,36 @@ class Probe:
                 self.report["cleanup"].append({"volume": self.volume, "removed": True})
         except Exception as failure: self.report["cleanup"].append({"volume": self.volume, "error": str(failure)})
 
+    def inspect_container_image(self, container, cleanup=False):
+        actual = container["Image"]
+        if actual == self.args.image_id:
+            return None
+        require(re.fullmatch(r"sha256:[0-9a-f]{64}", actual), "Invalid container image ID")
+        inspected = decoded(self.docker.run("image", "inspect", actual, cleanup=cleanup)[1])[0]
+        proof = {key: inspected[key] for key in ("Id", "Os", "Architecture", "RepoDigests")}
+        proof["queriedImageId"] = actual
+        verify_container_image(container, self.args.image_id, self.args.platform, proof)
+        return proof
+
+    def capture_before_removal(self, instance, cid):
+        daemon_pid = self.instances.get(instance, {}).get("daemonPid")
+        if daemon_pid is not None:
+            stopped = self.docker.run("exec", cid, "test", "!", "-d", f"/proc/{daemon_pid}", check=False, cleanup=True)[0] == 0
+            if not stopped:
+                self.control(instance, instance + ".cleanup-stop", "STOP", cleanup=True)
+                for unused in range(10):
+                    stopped = self.docker.run("exec", cid, "test", "!", "-d", f"/proc/{daemon_pid}", check=False, cleanup=True)[0] == 0
+                    if stopped: break
+                    time.sleep(0.05)
+            self.instances[instance]["daemonStoppedBeforeCapture"] = stopped
+        for remote in ("journal.jsonl", "daemon.stderr"):
+            status, data, unused = self.docker.run("exec", cid, "cat", "/work/control/" + remote,
+                                                   check=False, cleanup=True)
+            (self.output / (instance + "-" + remote)).write_bytes(data)
+            if remote == "journal.jsonl":
+                self.instances.get(instance, {})["journalCaptureExit"] = status
+                self.instances.get(instance, {})["journalSha256"] = digest(data)
+
     def execute(self):
         try:
             self.report["engine"] = decoded(self.docker.run("version", "--format", "{{json .Server}}")[1])
@@ -464,9 +526,10 @@ class Probe:
                 self.docker.run("pull", "--platform", self.args.platform, reference, timeout=120)
                 raw = self.docker.run("image", "inspect", self.args.image_id)[1]
             image = decoded(raw)[0]
-            require(image["Id"] == self.args.image_id and image["Os"] + "/" + image["Architecture"] == self.args.platform,
-                    "Docker image identity/platform differs from requested pin")
-            self.report["image"] = {key: image[key] for key in ("Id", "Os", "Architecture", "RepoDigests")}
+            inspection = {key: image[key] for key in ("Id", "Os", "Architecture", "RepoDigests")}
+            inspection["queriedImageId"] = self.args.image_id
+            verify_requested_image(inspection, self.args.image_id, self.args.platform, self.bundle)
+            self.report["image"] = inspection
             self.docker.run("volume", "create", "--label", LABEL + "=" + self.attempt, self.volume)
             volume = decoded(self.docker.run("volume", "inspect", self.volume)[1])[0]
             require(volume["Labels"].get(LABEL) == self.attempt, "Backing volume ownership mismatch")
@@ -502,6 +565,7 @@ class Probe:
 def qualify(report, output):
     """Derive acceptance from raw Java/control/journal evidence; never trust a passed flag."""
     require(report["status"] == "observed", "Probe did not complete normally")
+    verify_requested_image(report["image"], report["imageId"], report["platform"], report["bundle"])
     require(not any("error" in row for row in report["cleanup"]), "Cleanup failed")
     require(len(report["cleanup"]) == 5 and all(row["removed"] for row in report["cleanup"]), "Owned resources were not removed")
     expected_containers = {(name, value["containerId"]) for name, value in report["instances"].items()}
@@ -532,7 +596,8 @@ def qualify(report, output):
     journals, journal_counters = {}, {}
     for name in ("a", "b", "c", "d"):
         instance = report["instances"][name]; inspected = instance["inspection"]
-        require(inspected["Image"] == report["imageId"] and inspected["Id"] == instance["containerId"]
+        verify_container_image(inspected, report["imageId"], report["platform"], instance.get("imageInspection"))
+        require(inspected["Id"] == instance["containerId"]
                 and inspected["Config"]["Labels"].get(LABEL) == report["attemptId"], "Container identity mismatch")
         config = inspected["HostConfig"]
         require(config["Privileged"] is False and config["NetworkMode"] == "none"

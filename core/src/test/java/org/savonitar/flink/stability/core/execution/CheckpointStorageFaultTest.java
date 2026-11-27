@@ -541,6 +541,26 @@ class CheckpointStorageFaultTest {
         assertFalse(CheckpointStorageFault.healthyFinalCapture(fake.snapshot(false)));
     }
 
+    @Test void healthyControlRequiresFaultFreeEvidenceFromEveryStorageInstance() throws Exception {
+        var capture = new Fixture(Mode.HEALTHY).snapshot(true);
+        var control = new PhaseExecutionEvidence(List.of());
+        assertTrue(control.withCheckpointStorage(capture).storageConfirmed());
+        var taskManager = capture.instances().getLast();
+        for (var unexpected : List.of(
+                operation(TM, 3, "write", PREFIX + "3/state.bin", 5, 0, null),
+                operation(TM, 3, "ARM", "", 0, 1, "injected-fault"),
+                operation(TM, 3, "HEAL", "", 0, 2, null),
+                operation(TM, 3, "write", PREFIX + "3/state.bin", 0, 0, "foreign-fault"))) {
+            var operations = new ArrayList<>(taskManager.operations());
+            operations.add(unexpected);
+            var contradictory = new StorageFaultControl.InstanceEvidence(TM, taskManager.verification(), taskManager.status(),
+                    true, true, taskManager.journalPath(), taskManager.journalSha256(), taskManager.journalBytes(),
+                    operations.size(), operations, taskManager.commands(), List.of());
+            var altered = copy(capture, true, true, List.of(capture.instances().getFirst(), contradictory));
+            assertFalse(control.withCheckpointStorage(altered).storageConfirmed(), unexpected.toString());
+        }
+    }
+
     @Test void finalCaptureExceptionRetainsUnavailableEvidence() {
         V1AttemptRuntime runtime = proxy(V1AttemptRuntime.class, (method, arguments) -> {
             if (method.equals("storageSnapshot")) throw new IllegalStateException("journal capture failed");
@@ -870,9 +890,9 @@ class CheckpointStorageFaultTest {
             if (phase == 2 && instance.equals(TM) && mode == Mode.LEASE_EXPIRED) state = StorageFaultControl.State.EXPIRED;
             if (phase == 2 && instance.equals(TM) && mode == Mode.DAEMON_DEAD) state = StorageFaultControl.State.FATAL;
             var operations = new ArrayList<StorageFaultControl.Operation>();
-            operations.add(operation(instance, 1, "READY", "", 0, 0, ""));
-            if (instance.equals(TM)) operations.add(operation(instance, 2, "write", PREFIX + "3/state.bin", 0, 0, ""));
-            if (instance.equals(JM)) operations.add(operation(instance, 2, "read", PREFIX + "3/state.bin", 0, 0, ""));
+            operations.add(operation(instance, 1, "READY", "", 0, 0, null));
+            if (instance.equals(TM)) operations.add(operation(instance, 2, "write", PREFIX + "3/state.bin", 0, 0, null));
+            if (instance.equals(JM)) operations.add(operation(instance, 2, "read", PREFIX + "3/state.bin", 0, 0, null));
             boolean earlyEio = instance.equals(TM) && phase >= 1 && mode == Mode.EIO_BEFORE_ARM;
             if (earlyEio) operations.add(operation(instance, 3, "write", PREFIX + "4/state.bin", 5, 1, faultId));
             if (!replacement && phase >= 1) operations.add(operation(instance, earlyEio ? 4 : 3,
@@ -885,7 +905,7 @@ class CheckpointStorageFaultTest {
             if (!replacement && arm != null) arm.acknowledgements().stream().filter(command -> command.instance().equals(instance)).forEach(commands::add);
             if (!replacement && heal != null) heal.acknowledgements().stream().filter(command -> command.instance().equals(instance)).forEach(commands::add);
             boolean complete = !(phase == 2 && instance.equals(TM) && mode == Mode.INCOMPLETE_JOURNAL);
-            var observedStatus = new StorageFaultControl.Status(state, revision == 0 ? "" : faultId, revision, operations.size(),
+            var observedStatus = new StorageFaultControl.Status(state, revision == 0 ? null : faultId, revision, operations.size(),
                     revision == 1 ? 10000 : 0, revision == 1 ? 10_000_000_000L : 0, true, false);
             return new StorageFaultControl.InstanceEvidence(instance, verification(instance), observedStatus,
                     fenced || oldDead, complete, "/evidence/" + instance.instanceId() + ".jsonl", HASH, 1000, operations.size(),

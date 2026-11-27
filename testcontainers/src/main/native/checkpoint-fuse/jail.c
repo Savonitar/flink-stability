@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -59,6 +60,7 @@ int cj_type(const struct stat *attributes) {
 int cj_init(struct cj_jail *jail, const char *backing, const char *namespace_name) {
     if (!cf_identifier(namespace_name)) return -EINVAL;
     jail->backing_fd = jail->namespace_fd = -1;
+    jail->open_handles = 0;
     int fd = cj_absolute_directory(backing);
     if (fd < 0) return fd;
     struct stat st;
@@ -172,4 +174,46 @@ int cj_open(const struct cj_jail *jail, const char *path, int flags, mode_t mode
     error = cj_type(&attributes);
     if (error) { close(fd); return error; }
     return fd;
+}
+
+int cj_open_handle(struct cj_jail *jail, const char *path, int flags, mode_t mode, struct cj_handle **out) {
+    *out = NULL;
+    if (jail->open_handles >= CJ_MAX_HANDLES) return -EMFILE;
+
+    /* Once O_CREAT or O_TRUNC succeeds there must be no further allocation for a file. */
+    struct cj_handle *handle = calloc(1, sizeof(*handle));
+    if (!handle) return -ENOMEM;
+    handle->virtual_root = (flags & O_DIRECTORY) && !strcmp(path, "/");
+    handle->fd = -1;
+    if (!handle->virtual_root) {
+        int fd = cj_open(jail, path, flags, mode);
+        if (fd < 0) {
+            free(handle);
+            return fd;
+        }
+        handle->fd = fd;
+        if (flags & O_DIRECTORY) {
+            handle->directory = fdopendir(fd);
+            if (!handle->directory) {
+                int error = errno;
+                close(fd);
+                free(handle);
+                return -error;
+            }
+        }
+    }
+    strcpy(handle->path, path);
+    jail->open_handles++;
+    *out = handle;
+    return 0;
+}
+
+int cj_release_handle(struct cj_jail *jail, struct cj_handle *handle) {
+    int result = 0;
+    if (handle->directory) result = closedir(handle->directory);
+    else if (!handle->virtual_root) result = close(handle->fd);
+    if (result != 0) result = -errno;
+    free(handle);
+    jail->open_handles--;
+    return result;
 }

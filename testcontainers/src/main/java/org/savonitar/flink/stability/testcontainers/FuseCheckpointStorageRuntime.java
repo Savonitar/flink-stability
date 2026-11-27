@@ -35,6 +35,11 @@ final class FuseCheckpointStorageRuntime implements StorageFaultControl, AutoClo
     static final String CONTROL = "/run/flink-checkpoint-storage";
     static final String JOURNAL = CONTROL + "/journal.jsonl";
     static final String SOCKET = CONTROL + "/control.sock";
+    // PID 1 releases the foreground Flink launcher only after the root-side mount checks pass.
+    // The workload's stdout goes directly to the container's existing physical-process log.
+    static final List<String> FLINK_ENTRYPOINT = List.of("/bin/sh", "-ec",
+            "while [ ! -f \"$1\" ]; do sleep 0.1; done; shift; exec \"$@\"",
+            "flink-storage-start");
     static final String CACHE_POLICY = "direct_io=1,writeback_cache=0,entry_timeout=0,attr_timeout=0,negative_timeout=0,kernel_cache=0,auto_cache=0";
     static final int MAX_JOURNAL_BYTES = 16 * 1024 * 1024;
     static final int MAX_JOURNAL_RECORDS = 25_000;
@@ -135,8 +140,12 @@ final class FuseCheckpointStorageRuntime implements StorageFaultControl, AutoClo
             driver(deadline, "create checkpoint backing volume", () -> {
                 synchronized (volumeDriverLock) {
                     checkActive(deadline);
-                    return docker.createVolumeCmd().withName(volume)
-                            .withLabels(Map.of("org.savonitar.flink-stability.storage", storageId)).exec();
+                    // Ryuk's default filter requires the Testcontainers markers AND this session ID.
+                    // Put them on the create itself so an interrupted/lost reply still leaves an owned volume.
+                    var labels = new HashMap<>(DockerClientFactory.DEFAULT_LABELS);
+                    labels.put(DockerClientFactory.TESTCONTAINERS_SESSION_ID_LABEL, DockerClientFactory.SESSION_ID);
+                    labels.put("org.savonitar.flink-stability.storage", storageId);
+                    return docker.createVolumeCmd().withName(volume).withLabels(labels).exec();
                 }
             });
         }
@@ -148,14 +157,14 @@ final class FuseCheckpointStorageRuntime implements StorageFaultControl, AutoClo
                     name.equals("probe.jar") ? 0444 : 0555), HELPER + "/" + name);
         }
         container.withCreateContainerCmdModifier(command -> {
-            command.withUser("0:0").withEntrypoint("/bin/sh", "-c");
+            command.withPlatform(target.platform()).withUser("9999:9999").withEntrypoint(FLINK_ENTRYPOINT);
             var host = command.getHostConfig();
             List<Bind> binds = new ArrayList<>(host.getBinds() == null ? List.of() : Arrays.asList(host.getBinds()));
             binds.add(new Bind(volume, new Volume(RAW), AccessMode.rw));
             host.withBinds(binds).withCapDrop(Capability.ALL).withCapAdd(Capability.SYS_ADMIN)
                     .withDevices(new Device("rwm", "/dev/fuse", "/dev/fuse"))
                     .withPrivileged(false).withSecurityOpts(List.of("no-new-privileges:true"));
-            command.withCmd(supervisor(mount.logPath()));
+            command.withCmd(mount.launchArguments());
         });
         return mount;
     }
@@ -163,11 +172,6 @@ final class FuseCheckpointStorageRuntime implements StorageFaultControl, AutoClo
     /** The daemon and independent capture parser use the same fixed attempt bounds. */
     static String journalLimitArguments() {
         return "--max-journal-bytes " + MAX_JOURNAL_BYTES + " --max-journal-records " + MAX_JOURNAL_RECORDS;
-    }
-
-    static String supervisor(String log) {
-        if (!log.matches("/flink/evidence/[A-Za-z0-9_.-]+")) throw new IllegalArgumentException("Invalid log path");
-        return "exec tail --retry -n +1 -F '" + log + "'";
     }
 
     void verifyCreated(Mount mount) {
@@ -190,7 +194,7 @@ final class FuseCheckpointStorageRuntime implements StorageFaultControl, AutoClo
                 || !identity.containerImageId().equals(inspected.getImageId()))
             throw new IllegalStateException("FUSE container image identity differs from its pre-start receipt");
         var host = inspected.getHostConfig();
-        if (!"0:0".equals(inspected.getConfig().getUser())
+        if (!"9999:9999".equals(inspected.getConfig().getUser())
                 || Boolean.TRUE.equals(host.getPrivileged())
                 || !Set.of(Capability.ALL).equals(new HashSet<>(Arrays.asList(host.getCapDrop())))
                 || !Set.of(Capability.SYS_ADMIN).equals(new HashSet<>(Arrays.asList(host.getCapAdd())))
@@ -205,8 +209,8 @@ final class FuseCheckpointStorageRuntime implements StorageFaultControl, AutoClo
             throw new IllegalStateException("Owned backing volume or isolated FUSE mount layout differs");
         if (host.getSecurityOpts() == null || !host.getSecurityOpts().contains("no-new-privileges:true"))
             throw new IllegalStateException("FUSE container no-new-privileges is unconfirmed");
-        if (!Arrays.equals(inspected.getConfig().getEntrypoint(), new String[]{"/bin/sh", "-c"})
-                || !Arrays.equals(inspected.getConfig().getCmd(), new String[]{supervisor(mount.logPath())}))
+        if (!Arrays.equals(inspected.getConfig().getEntrypoint(), FLINK_ENTRYPOINT.toArray(String[]::new))
+                || !Arrays.equals(inspected.getConfig().getCmd(), mount.launchArguments().toArray(String[]::new)))
             throw new IllegalStateException("FUSE supervisor differs from prepared launch contract");
     }
 
@@ -233,16 +237,22 @@ final class FuseCheckpointStorageRuntime implements StorageFaultControl, AutoClo
                 mount.instance = new Instance(mount.logicalName, mount.container.classLoadProcess(),
                         mount.container.getContainerId(), mount.instanceId, mount.role, positive(receipt, "daemonPid"));
                 mount.status = status(receipt);
-                if (mount.status.state() != State.HEALTHY || !mount.status.journalComplete())
-                    throw new IllegalStateException("FUSE initial state is not healthy");
-                break;
+                if (readyToLaunch(mount.status)) break;
             }
             pause(deadline);
         }
         verifyMountAndAccess(mount, deadline);
-        String role = mount.role == FlinkComponentRole.JOB_MANAGER ? "jobmanager" : "taskmanager";
-        requireSuccess(exec(mount, "9999:9999", deadline, "/bin/sh", "-eu", "-c",
-                "/bin/bash " + FlinkProcessConfiguration.LAUNCHER_PATH + " " + role + " > " + mount.logPath() + " 2>&1 < /dev/null &"));
+        requireSuccess(exec(mount, "0:0", deadline, "/usr/bin/touch", mount.readyFile()));
+    }
+
+    static boolean readyToLaunch(Status status) {
+        if (!status.journalComplete() || status.stopping() || status.revision() != 0 || status.faultId() != null)
+            throw new IllegalStateException("FUSE initial journal or control state is invalid");
+        return switch (status.state()) {
+            case STARTING -> false;
+            case HEALTHY -> true;
+            default -> throw new IllegalStateException("Unexpected initial FUSE state: " + status.state());
+        };
     }
 
     static String verifiedMountLine(String mountInfo) {
@@ -775,7 +785,14 @@ final class FuseCheckpointStorageRuntime implements StorageFaultControl, AutoClo
         String journalPath, journalSha256; long journalBytes;
         List<Operation> operations = List.of(); final List<Command> commands = new ArrayList<>(); final List<String> diagnostics = new ArrayList<>();
         Mount(VerifiedFlinkContainer container, String logicalName, FlinkComponentRole role) { this.container = container; this.logicalName = logicalName; this.role = role; }
-        String logPath() { return EVIDENCE + "/flink-" + instanceId + ".log"; }
+        String readyFile() { return "/run/flink-storage-ready-" + instanceId; }
+        List<String> launchArguments() {
+            String roleName = role == FlinkComponentRole.JOB_MANAGER ? "jobmanager" : "taskmanager";
+            List<String> arguments = new ArrayList<>();
+            arguments.add(readyFile());
+            arguments.addAll(FlinkProcessConfiguration.launcher(roleName));
+            return List.copyOf(arguments);
+        }
         InstanceEvidence evidence() { return new InstanceEvidence(instance, verification, status, dead, journalComplete && status != null && status.journalComplete(), journalPath, journalSha256, journalBytes, operations.size(), operations, commands, diagnostics); }
     }
 }

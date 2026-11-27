@@ -98,7 +98,8 @@ class ImageIdentityVerifierTest {
         DockerClient docker = docker(() -> new InspectImageResponse().withId(INDEX).withRepoDigests(List.of(REPO_DIGEST)),
                 () -> new Info().withDriver("overlayfs").withDriverStatuses(List.of(
                         List.of("driver-type", "io.containerd.snapshotter.v1"), List.of("irrelevant", "not retained"))), calls);
-        var captured = ImageIdentityVerifier.capture(docker, "physical-container", deadline(Duration.ofSeconds(1)));
+        var captured = ImageIdentityVerifier.capture(docker, "physical-container", deadline(Duration.ofSeconds(1)),
+                Optional.empty());
         assertEquals(List.of("container:physical-container", "image:" + CONFIG, "info"), calls);
         assertEquals(INDEX, captured.inspectedImageId()); assertEquals(List.of(REPO_DIGEST), captured.repoDigests());
         assertEquals(Optional.of("io.containerd.snapshotter.v1"), captured.driverType());
@@ -109,7 +110,22 @@ class ImageIdentityVerifierTest {
                 () -> new Info().withDriver("overlayfs").withDriverStatuses(List.of(
                         List.of("driver-type", "one"), List.of("driver-type", "two"))), new ArrayList<>());
         assertThrows(IllegalStateException.class,
-                () -> ImageIdentityVerifier.capture(docker, "physical-container", deadline(Duration.ofSeconds(1))));
+                () -> ImageIdentityVerifier.capture(docker, "physical-container", deadline(Duration.ofSeconds(1)), Optional.empty()));
+    }
+
+    @Test void fuseRejectsOtherPlatformsSharingTheSameRepositoryIndex() {
+        var arm64 = Optional.of("linux/arm64");
+        var image = new InspectImageResponse().withId(INDEX).withRepoDigests(List.of(REPO_DIGEST)).withOs("linux");
+        var docker = docker(() -> image, () -> new Info().withDriver("overlayfs"), new ArrayList<>());
+        for (String invalidArch : new String[]{null, "amd64"}) {
+            image.withArch(invalidArch);
+            var failure = assertThrows(IllegalStateException.class, () ->
+                    ImageIdentityVerifier.capture(docker, "physical-container", deadline(Duration.ofSeconds(1)), arm64));
+            assertTrue(failure.getMessage().contains("platform mismatch"));
+        }
+        image.withArch("arm64");
+        assertEquals(INDEX, ImageIdentityVerifier.capture(docker, "physical-container", deadline(Duration.ofSeconds(1)),
+                arm64).inspectedImageId());
     }
 
     @Test void uncooperativeImageInspectReturnsBoundedlyAndCannotAdvanceToInfoAfterTimeout() throws Exception {
@@ -122,7 +138,7 @@ class ImageIdentityVerifierTest {
         }, () -> { infoCalls.incrementAndGet(); return new Info().withDriver("overlay2"); }, new ArrayList<>());
         try {
             assertTimeoutPreemptively(Duration.ofSeconds(2), () -> assertThrows(ContainerOperationTimeoutException.class,
-                    () -> ImageIdentityVerifier.capture(docker, "physical-container", deadline(Duration.ofMillis(100)))));
+                    () -> ImageIdentityVerifier.capture(docker, "physical-container", deadline(Duration.ofMillis(100)), Optional.empty())));
             assertEquals(0, infoCalls.get());
         } finally { release.countDown(); }
         assertTrue(returned.await(1, TimeUnit.SECONDS));

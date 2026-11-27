@@ -2,8 +2,8 @@
 
 For documentation changes, stage the intended files and run
 `python3 -B tools/check_doc_links.py` plus `git diff --check`. The link check
-requires relative targets to exist in the tracked repository; ignored local
-evidence cannot satisfy a published link. Follow the
+requires relative targets to exist in the tracked repository and checks archive
+links against the published commit and member inventory. Follow the
 [evidence publication checklist](evidence/README.md) for sanitized copies and
 separate original/copy hashes.
 

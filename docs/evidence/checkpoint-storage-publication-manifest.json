@@ -6,9 +6,11 @@
     "releaseTagCommit": "c92aa34ff403fdc17bd75dbdf3afd89984ec7cfc",
     "asset": "checkpoint-storage-review-evidence-20261030.tar.gz",
     "url": "https://github.com/Savonitar/flink-stability/releases/download/checkpoint-storage-review-archive-20261030/checkpoint-storage-review-evidence-20261030.tar.gz",
+    "assetApiUrl": "https://api.github.com/repos/Savonitar/flink-stability/releases/assets/711325010",
     "bytes": 320057,
     "sha256": "e831b0454b26f4003300a640a6809bb544b1b3c9c4fa45f0e385fdd893d9ab22",
-    "historicalPublicationCommit": "a827fca4d645bfe517f6cf3762c197588b3a7c3e",
+    "historicalPublicationCommit": "c92aa34ff403fdc17bd75dbdf3afd89984ec7cfc",
+    "localSourceCommit": "a827fca4d645bfe517f6cf3762c197588b3a7c3e",
     "sourceTree": "e663bc3fef3cb4511d99b81cd05eb36c86cb6329",
     "inventory": {
       "member": "ARCHIVE-INVENTORY.json",

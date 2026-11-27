@@ -4,6 +4,8 @@ from pathlib import Path, PurePosixPath
 import stat
 
 MUTABLE_TREES = {"attempts", "validation"}
+# ArtifactWorkspace closes each plan-* directory but keeps these empty staging ancestors.
+STAGING_DIRECTORIES = {".flink-stability", ".flink-stability/artifacts", ".flink-stability/artifacts/prepared"}
 RUNNER_RECEIPTS = {"execution-started.json", "execution-finished.json",
                    "validation-started.json", "validation-finished.json"}
 MAX_ENTRIES = 100_000
@@ -27,11 +29,12 @@ def validate(batch, frozen_files, framework_files):
     batch = Path(batch).absolute()
     require(isinstance(frozen_files, dict) and isinstance(framework_files, dict), "Missing frozen file inventory")
     expected = {relative(name) for name in frozen_files}
-    require(not any(name.split("/")[0] in MUTABLE_TREES or name in RUNNER_RECEIPTS
+    require(not any(name.split("/")[0] in MUTABLE_TREES | {".flink-stability"} or name in RUNNER_RECEIPTS
                     or name == "manifest.json" for name in expected), "Frozen input claims a mutable runner path")
     expected.update("framework/" + relative(name) for name in framework_files)
     expected.update({"manifest.json", "framework/manifest.json"})
     directories = {str(parent) for name in expected for parent in PurePosixPath(name).parents if str(parent) != "."}
+    directories.update(STAGING_DIRECTORIES)
     observed = set()
     visited = 0
     for current, children, files in os.walk(batch, followlinks=False):

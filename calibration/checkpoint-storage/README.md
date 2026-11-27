@@ -141,7 +141,9 @@ never overwrite the frozen manifest or rerun an existing attempt directory.
 
 The batch file inventory is exact. Only `attempts/`, `validation/` and the four
 named `execution-{started,finished}.json` / `validation-{started,finished}.json`
-runner receipts may grow after freezing. Extra evidence, catalogs, recipe files,
+runner receipts may grow after freezing. The CLI also leaves the empty staging
+path `.flink-stability/artifacts/prepared/`. Its three directories are allowed.
+Any retained plan directory or staged file fails the inventory check. Extra evidence, catalogs, recipe files,
 empty directories and Python bytecode are rejected; `__pycache__` is forbidden
 even inside mutable output trees. Save generated reports outside the frozen batch.
 

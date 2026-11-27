@@ -358,14 +358,31 @@ class StateRecoveryCheckerTest(unittest.TestCase):
             self.assertFalse(row["confirmed"])
 
     def test_raw_marker_lines_are_bound_to_typed_provenance(self):
-        markers = fixture("mutant", "restart")[0]["evidence"]["stateRecovery"]["trace"]["markers"]
+        evidence = fixture("mutant", "restart")[0]["evidence"]
+        markers = evidence["stateRecovery"]["trace"]["markers"]
         with tempfile.TemporaryDirectory() as name:
             directory = Path(name).resolve()
             write_marker_logs(directory, markers)
-            self.assertEqual(len(check.verify_marker_logs(directory, markers)), 2)
+            self.assertEqual(len(check.verify_marker_logs(directory, evidence)), 2)
             markers[-2]["keyProgress"]["newSum"] = 99
             with self.assertRaises(ValueError):
-                check.verify_marker_logs(directory, markers)
+                check.verify_marker_logs(directory, evidence)
+
+    def test_extra_unreported_reset_in_replacement_log_disqualifies_matrix(self):
+        with tempfile.TemporaryDirectory() as name:
+            batch = Path(name).resolve() / "jobs/batch"
+            matrix_fixture(batch)
+            path = batch / "attempts/mutant-restart/run-1/logs/flink-stability-output-taskmanager-1-2.log"
+            reset = next(line for line in path.read_bytes().splitlines(keepends=True)
+                         if line.startswith(b"STATE_PREFIX_MUTANT_RESET "))
+            with path.open("ab") as handle:
+                handle.write(reset.replace(b"jobId=job-123 ", b"jobId=another-job "))
+            self.assertTrue(check.check_matrix(batch)["qualified"])
+            with path.open("ab") as handle:
+                handle.write(reset)
+            report = check.check_matrix(batch)
+            self.assertFalse(report["qualified"])
+            self.assertIn("Unreported", report["errors"][0]["error"])
 
     def test_rejects_duplicate_json_and_symlink_or_traversal_evidence(self):
         with self.assertRaises(ValueError):

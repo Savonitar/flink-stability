@@ -114,7 +114,12 @@ public final class ExecutablePhaseExecutor {
                 ExecutableScenarioPlan.ProtocolFault fault) throws IOException, InterruptedException;
 
         @FunctionalInterface
-        interface ArmedAction { void run() throws Exception; }
+        interface ArmedAction {
+            void run() throws Exception;
+
+            /** If the requested action was skipped, heal immediately and retain the proxy's observations. */
+            default boolean skipped() { return false; }
+        }
 
         default PhaseExecutionEvidence.NetworkFault inject(String path,
                 ExecutableScenarioPlan.ProtocolFault fault, ArmedAction afterArmed) throws Exception {
@@ -671,14 +676,18 @@ public final class ExecutablePhaseExecutor {
         try {
             PhaseExecutionEvidence.NetworkFault observed = fault.restartTaskManager().isEmpty()
                     ? networkFaults.inject(path, fault)
-                    : networkFaults.inject(path, fault, () -> {
-                        String name = fault.restartTaskManager().orElseThrow();
-                        killTaskManager(phaseIndex, phaseName, path + "/restart/kill", loopIterations, job,
-                                new ExecutableScenarioPlan.KillTaskManager(name), evidence);
-                        if (!evidence.stopped()) {
-                            restartTaskManager(phaseIndex, phaseName, path + "/restart", loopIterations,
-                                    new ExecutableScenarioPlan.RestartTaskManager(name), evidence);
+                    : networkFaults.inject(path, fault, new NetworkFaults.ArmedAction() {
+                        @Override public void run() throws PhaseExecutionException {
+                            String name = fault.restartTaskManager().orElseThrow();
+                            killTaskManager(phaseIndex, phaseName, path + "/restart/kill", loopIterations, job,
+                                    new ExecutableScenarioPlan.KillTaskManager(name), evidence);
+                            if (!skipped()) {
+                                restartTaskManager(phaseIndex, phaseName, path + "/restart", loopIterations,
+                                        new ExecutableScenarioPlan.RestartTaskManager(name), evidence);
+                            }
                         }
+
+                        @Override public boolean skipped() { return evidence.stopped(); }
                     });
             evidence.networkFaults.add(observed);
             // An armed proxy can finish healing even if its requested TaskManager restart was skipped.
