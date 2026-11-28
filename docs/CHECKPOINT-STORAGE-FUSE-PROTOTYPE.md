@@ -119,7 +119,8 @@ SHA-256. It then disconnects the container from the network and installs the
 verified local files with package sources disabled and an empty index directory.
 This allows a locked build after a newer version replaces a package in Ubuntu's
 live index. The new build directory retains the packages, sources, command
-receipts and compiler output.
+receipts and compiler output. For a dependency update, follow the
+[lock refresh procedure](../testcontainers/src/main/native/checkpoint-fuse/README.md#refresh-the-dependency-lock).
 
 The resulting helper links libfuse 3.14.0 statically; its only dynamic dependencies
 are the original image's libc and loader. The Java probe is compiled with JDK 21

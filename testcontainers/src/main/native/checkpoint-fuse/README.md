@@ -49,7 +49,73 @@ Its fixed-clock aggregation case performs 100,000 successful metadata callbacks
 with 100 SUMMARY entries plus the two startup entries. Live mount behavior and
 the daemon binary are checked separately in a fresh pinned-image helper build.
 
-The lock's `sources` and `signedIndexSha256` identify the original Ubuntu indexes
+The lock's `sources` and `verification.signedIndexSha256` identify the original Ubuntu indexes
 used to select the packages. Each fresh build retrieves the locked packages from
 the Ubuntu archive snapshot at `20261030T000000Z`, verifies their metadata, sizes
 and SHA-256 hashes, and disconnects the build container before installation.
+
+## Refresh the dependency lock
+
+Canonical intends to make snapshots available for at least the preceding two
+years. It gives no guarantee of longer retention. Each successful helper build
+retains the verified Debian archives under `packages/`.
+[Ubuntu Snapshot Service](https://snapshot.ubuntu.com/)
+
+For a dependency update, start a disposable root shell in the pristine
+`linux/arm64` Flink image pinned by `imageDigest` in [dependencies.json](dependencies.json).
+APT uses the image's installed package database to select the additional packages
+and upgrades needed for the four build roots. Choose a UTC snapshot timestamp
+and run the following inside that container. The example uses the existing date.
+
+```sh
+set -eu
+snapshot=20261030T000000Z
+archive="https://snapshot.ubuntu.com/ubuntu/$snapshot/"
+mkdir -p /tmp/lock-lists/partial /tmp/lock-debs/partial /tmp/lock-sources.d
+cat > /tmp/lock.sources <<EOF
+Types: deb
+URIs: $archive
+Suites: noble noble-updates noble-security
+Components: main universe
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+Check-Valid-Until: no
+EOF
+cat > /tmp/lock-apt.conf <<'EOF'
+Dir::Etc::sourcelist "/tmp/lock.sources";
+Dir::Etc::sourceparts "/tmp/lock-sources.d";
+Dir::State::lists "/tmp/lock-lists";
+Dir::Cache::archives "/tmp/lock-debs";
+EOF
+export APT_CONFIG=/tmp/lock-apt.conf
+apt-get --error-on=any update
+apt-get --yes --download-only --no-install-recommends --reinstall install \
+  gcc libc6-dev libfuse3-dev pkg-config
+sha256sum /tmp/lock-lists/*_InRelease /usr/share/keyrings/ubuntu-archive-keyring.gpg
+for deb in /tmp/lock-debs/*.deb; do
+  name=$(dpkg-deb -f "$deb" Package)
+  version=$(dpkg-deb -f "$deb" Version)
+  apt-cache show "$name=$version" | sed -n '/^\(Package\|Version\|Architecture\|Filename\|Size\|SHA256\): /p'
+  dpkg-deb -f "$deb" Architecture
+  wc -c < "$deb"
+  sha256sum "$deb"
+done
+```
+
+The dated source disables the freshness check for historical metadata. APT
+still verifies the Ubuntu signatures and index hashes. In a new candidate lock,
+record the exact deb822 source under `sources` and the three InRelease hashes
+and archive keyring hash under `verification.signedIndexSha256`. For each
+downloaded archive, use the signed package stanza matching its name, version,
+architecture, byte size and SHA-256. Copy those fields to `packages`, use
+`Filename` for `filename` and append it to `archive` for `url`. Record the four
+selected versions in `roots`. Review the package/version delta against the
+previous lock.
+
+Update `SOURCES` and `PACKAGE_URL_ROOT` in the builder to match the candidate
+lock, and update the pinned timestamp and rejected alternate timestamp in
+`tools/tests/test_checkpoint_storage_build.py`. From the repository root, run
+`python3 -m unittest discover -s tools/tests -p 'test_checkpoint_storage_build.py'`,
+then follow [Build and run](../../../../../docs/CHECKPOINT-STORAGE-FUSE-PROTOTYPE.md#build-and-run)
+with a fresh output directory. Check the downloaded package count, native
+self-tests, pristine-image Java smoke and three artifact hashes in the new
+`build-evidence.json`. Keep existing builds and qualification records intact.
