@@ -118,4 +118,7 @@ lock, and update the pinned timestamp and rejected alternate timestamp in
 then follow [Build and run](../../../../../docs/CHECKPOINT-STORAGE-FUSE-PROTOTYPE.md#build-and-run)
 with a fresh output directory. Check the downloaded package count, native
 self-tests, pristine-image Java smoke and three artifact hashes in the new
-`build-evidence.json`. Keep existing builds and qualification records intact.
+`build-evidence.json`. The standalone probe and Flink bundle validator both
+require `libfuseVersion` to be `3.14.0`. An Ubuntu packaging revision can change
+while preserving this value. An upstream version change requires updating both
+validators and qualifying the new bundle. Keep existing qualification records intact.
