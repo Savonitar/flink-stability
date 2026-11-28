@@ -136,10 +136,13 @@ not timer-driven sleeps against an opaque TCP connection.
   ```
 
   `occurrences` and `trigger_deadline` are required for a counted fault and
-  rejected for a held one. The step waits until every occurrence has completed or
-  the trigger deadline has passed, and heals the rule either way. A counted fault
-  is how a scenario loses *one* specific message, such as the commit response of
-  the canonical example, instead of a time window of traffic.
+  rejected for a held one. The step normally waits until every occurrence has
+  completed or the trigger deadline has passed, then heals the rule. If the
+  step includes a TaskManager restart and keyed-state readiness skips the kill,
+  the runner requests healing immediately. It retains the observed occurrences
+  and the heal acknowledgement and marks the compound step `UNCONFIRMED`.
+  A counted fault can lose one specific message, such as the commit response in
+  the example above.
 
 ## 4. Supported Kafka API matches
 
